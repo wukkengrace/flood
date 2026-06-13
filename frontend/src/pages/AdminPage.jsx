@@ -62,6 +62,7 @@ function LeafletMap({ incidents, resources, rescueUnits }) {
 
     incidents.forEach(inc => {
       if (!inc.lat || !inc.lon || inc.status === 'Resolved') return;
+<<<<<<< HEAD
       
       let c = inc.flood_level > 0 ? FLOOD_COLORS[inc.flood_level] : (inc.severity === 'Critical' ? '#D32F2F' : inc.severity === 'High' ? '#E65100' : inc.severity === 'Medium' ? '#F57F17' : '#006241');
       let animCls = inc.priority === 'ULTRA_PRIORITY' ? 'animate-bounce' : inc.severity === 'Critical' ? 'animate-pulse' : '';
@@ -81,6 +82,23 @@ function LeafletMap({ incidents, resources, rescueUnits }) {
       const m = window.L.marker([inc.lat, inc.lon], { icon })
         .addTo(map)
         .bindPopup(`<b>INC #${inc.id}</b><br>${pausedLabel}${inc.victim_name || inc.phone}<br>Emergency: ${inc.emergency_type}<br>Severity: ${inc.severity}<br>Victims: ${inc.total_victims}`);
+=======
+      const isPaused = inc.status === 'PAUSED_BY_OVERRIDE';
+      const c = inc.flood_level > 0 ? FLOOD_COLORS[inc.flood_level] : (inc.severity === 'Critical' ? '#ff2d2d' : inc.severity === 'High' ? '#ff8c00' : inc.severity === 'Medium' ? '#f5c518' : '#00e676');
+      const markerColor = isPaused ? '#ff8c00' : c;
+      const markerBorder = isPaused ? '#6b7280' : '#fff';
+      const animClass = isPaused ? 'animate-pulse'
+        : inc.priority === 'ULTRA_PRIORITY' ? 'animate-bounce'
+        : inc.severity === 'Critical' ? 'animate-pulse' : '';
+      const icon = window.L.divIcon({
+        className: "", iconSize: [24, 24], iconAnchor: [12, 12],
+        html: `<div class="${animClass}" style="width:20px;height:20px;border-radius:50%;background:${markerColor};
+              border:2px solid ${markerBorder};box-shadow:0 0 12px ${markerColor};">&nbsp;</div>`
+      });
+      const m = window.L.marker([inc.lat, inc.lon], { icon })
+        .addTo(map)
+        .bindPopup(`<b>INC #${inc.id}</b>${isPaused ? ' ⏸ <b style="color:#ff8c00">PAUSED</b>' : ''}<br>${inc.victim_name || inc.phone}<br>Emergency: ${inc.emergency_type}<br>Severity: ${inc.severity}<br>Victims: ${inc.total_victims}<br>Status: ${inc.status}`);
+>>>>>>> origin/main
       markersRef.current.push(m);
     });
 
@@ -105,6 +123,7 @@ function LeafletMap({ incidents, resources, rescueUnits }) {
 
   return (
     <div className="relative">
+<<<<<<< HEAD
       <div ref={mapRef} className="h-[420px] rounded-xl border border-[#DEE2E6] shadow-sm z-10" />
       <div className="absolute top-3 right-3 bg-white/95 backdrop-blur border border-[#DEE2E6] rounded-lg p-2 z-[1000] text-[10px] space-y-1 text-[#5A6070] shadow-md">
         <div className="text-[#D32F2F] font-bold">● Incident</div>
@@ -112,6 +131,15 @@ function LeafletMap({ incidents, resources, rescueUnits }) {
         <div className="text-[#1A237E]">🚒 Rescue Unit (Avail)</div>
         <div className="text-[#E65100]">🚒 Rescue Unit (Deployed)</div>
         <div className="text-[#E65100]">⏸ Paused (Override)</div>
+=======
+      <div ref={mapRef} className="h-[420px] rounded-xl border border-[rgba(30,48,80,0.5)] shadow-[0_0_20px_rgba(41,121,255,0.1)] z-10" />
+      <div className="absolute top-3 right-3 bg-[rgba(5,12,24,0.85)] backdrop-blur border border-[rgba(30,48,80,0.5)] rounded-lg p-2 z-[1000] text-[10px] space-y-1 text-gray-300 shadow-lg">
+        <div className="text-[#ff2d2d] font-bold">● Incident</div>
+        <div className="text-[#ff8c00]">⏸ Paused (Override)</div>
+        <div className="text-[#00e676]">🏥 Hospital / ⛺ Shelter</div>
+        <div className="text-[#2979ff]">🚒 Rescue Unit (Avail)</div>
+        <div className="text-[#ff8c00]">🚒 Rescue Unit (Deployed)</div>
+>>>>>>> origin/main
       </div>
     </div>
   );
@@ -148,6 +176,7 @@ function ThoughtTrace({ incidentId, events, autoStart }) {
   }, [lines, events]);
 
   const getLogColor = (l) => {
+<<<<<<< HEAD
     if(l.startsWith("[Comm")) return "text-[#1A237E]";
     if(l.startsWith("[Stra")) return "text-[#7B1FA2]";
     if(l.startsWith("[Loca") || l.startsWith("[Liaison]")) return "text-[#006241]";
@@ -163,6 +192,24 @@ function ThoughtTrace({ incidentId, events, autoStart }) {
     if(l.startsWith("[ERROR]") || l.startsWith("[WARNING]") || l.startsWith("[CRITICAL]")) return "text-[#D32F2F] bg-[#D32F2F]/8 inline p-1 rounded font-bold";
     if(l.startsWith("[Audit]")) return "text-[#8C919A] italic";
     return "text-[#5A6070]";
+=======
+    if(l.startsWith("[Comm")) return "text-[#2979ff]";
+    if(l.startsWith("[Stra")) return "text-[#bf00ff]";
+    if(l.startsWith("[Loca") || l.startsWith("[Liaison]")) return "text-[#00e676]";
+    if(l.startsWith("[Oper")) return "text-[#f5c518]";
+    if(l.startsWith("[Priority Engine]")) return "text-[#ff2d2d] font-bold";
+    if(l.startsWith("[Fleet Gate]")) return "text-[#ff8c00] font-bold";
+    if(l.startsWith("[Override]")) return "text-[#ff8c00] bg-[#ff8c00]/10 inline p-1 rounded font-bold";
+    if(l.includes("[OVERRIDE_PAUSE]")) return "text-[#ff8c00] bg-[#ff8c00]/10 inline p-1 rounded font-bold";
+    if(l.includes("[OVERRIDE_RESUME]")) return "text-[#00e676] bg-[#00e676]/10 inline p-1 rounded font-bold";
+    if(l.startsWith("[Admission Paused]")) return "text-[#ff8c00] bg-[#ff8c00]/10 inline p-1 rounded font-bold";
+    if(l.startsWith("[Admission]")) return "text-[#bf00ff]";
+    if(l.startsWith("[Shelter Fallback]")) return "text-[#f5c518] bg-[#f5c518]/10 inline p-1 rounded font-bold";
+    if(l.startsWith("[DONE]") || l.startsWith("[Rescue Complete]") || l.startsWith("[Admission Complete]")) return "text-[#00e676] bg-[#00e676]/10 inline p-1 rounded font-bold";
+    if(l.startsWith("[ERROR]") || l.startsWith("[WARNING]") || l.startsWith("[CRITICAL]")) return "text-[#ff2d2d] bg-[#ff2d2d]/10 inline p-1 rounded font-bold";
+    if(l.startsWith("[Audit]")) return "text-[#607080] italic";
+    return "text-gray-400";
+>>>>>>> origin/main
   };
 
   return (
