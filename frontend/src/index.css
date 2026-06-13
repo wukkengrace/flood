@@ -2,96 +2,96 @@
 
 @layer base {
   :root {
-    --bg-dark: #020813;
-    --panel-bg: rgba(6, 14, 25, 0.7);
-    --panel-border: rgba(30, 48, 80, 0.5);
-    
-    --color-critical: #ff2d2d;
-    --color-high: #ff8c00;
-    --color-medium: #f5c518;
-    --color-low: #00e676;
-    
-    --font-mono: 'Courier New', Courier, monospace;
+    --bg-light: #F8F9FA;
+    --surface: #FFFFFF;
+    --surface-alt: #F0F2F5;
+    --border: #DEE2E6;
+    --border-dark: #CED4DA;
+
+    --primary: #1A237E;
+    --primary-light: #3949AB;
+    --secondary: #006241;
+    --alert: #D32F2F;
+    --gold: #FFD700;
+
+    --text-primary: #1A1A2E;
+    --text-secondary: #5A6070;
+    --text-muted: #8C919A;
+
+    --color-critical: #D32F2F;
+    --color-high: #E65100;
+    --color-medium: #F57F17;
+    --color-low: #2E7D32;
+
     --font-sans: 'Inter', system-ui, sans-serif;
   }
 
   body {
-    background-color: var(--bg-dark);
-    color: #c8d8e8;
+    background-color: var(--bg-light);
+    color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
     overflow-x: hidden;
     font-family: var(--font-sans);
   }
 
-  h1, h2, h3, h4, .mono {
-    font-family: var(--font-mono);
+  h1, h2, h3, h4 {
+    font-family: var(--font-sans);
+    font-weight: 700;
   }
 }
 
 @layer components {
-  .glass-panel {
-    background-color: var(--panel-bg);
-    border-color: var(--panel-border);
-    @apply backdrop-blur-md rounded-xl border shadow-xl relative overflow-hidden;
-  }
-  
-  .glass-panel::before {
-    content: '';
-    @apply absolute inset-0 pointer-events-none opacity-20;
-    background: linear-gradient(135deg, rgba(255,255,255,0.1) 0%, transparent 100%);
+  /* ── Government Portal Card ─────────────────────────────────────────── */
+  .gov-card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    @apply rounded-xl shadow-[0_4px_20px_rgba(0,0,0,0.05)] relative overflow-hidden;
   }
 
   .btn-primary {
-    @apply relative overflow-hidden bg-[#2979ff]/10 text-[#2979ff] border border-[#2979ff]/50 px-4 py-2 rounded-lg font-bold tracking-wider text-[12px] uppercase transition-all duration-300 hover:bg-[#2979ff]/20 hover:shadow-[0_0_15px_rgba(41,121,255,0.4)] active:scale-95;
+    @apply relative overflow-hidden bg-[#1A237E] text-white px-4 py-2 rounded-lg font-semibold tracking-wide text-[12px] uppercase transition-all duration-300 hover:bg-[#3949AB] hover:shadow-lg active:scale-95;
   }
 
   .btn-success {
-    @apply relative overflow-hidden bg-[#00e676]/10 text-[#00e676] border border-[#00e676]/50 px-4 py-2 rounded-lg font-bold tracking-wider text-[12px] uppercase transition-all duration-300 hover:bg-[#00e676]/20 hover:shadow-[0_0_15px_rgba(0,230,118,0.4)] active:scale-95;
+    @apply relative overflow-hidden bg-[#006241] text-white px-4 py-2 rounded-lg font-semibold tracking-wide text-[12px] uppercase transition-all duration-300 hover:bg-[#00783E] hover:shadow-lg active:scale-95;
   }
 
   .input-field {
-    @apply bg-[#0a1624] border border-[#1e3050] rounded-md text-[#c8d8e8] px-3 py-2 text-sm font-mono w-full focus:outline-none focus:border-[#2979ff] focus:ring-1 focus:ring-[#2979ff] transition-all;
+    @apply bg-white border border-[#DEE2E6] rounded-md text-[#1A1A2E] px-3 py-2 text-sm w-full focus:outline-none focus:border-[#1A237E] focus:ring-1 focus:ring-[#1A237E] transition-all;
   }
 
   /* ── SOS Chatbot Styles ──────────────────────────────────────────────── */
   .sos-input {
-    @apply bg-[#0a1624] border border-[#1e3050] rounded-xl text-[#c8d8e8] px-4 py-3 text-sm font-mono w-full focus:outline-none focus:border-[#2979ff] focus:ring-1 focus:ring-[#2979ff] transition-all;
+    @apply bg-white border border-[#DEE2E6] rounded-xl text-[#1A1A2E] px-4 py-3 text-sm w-full focus:outline-none focus:border-[#1A237E] focus:ring-1 focus:ring-[#1A237E] transition-all;
   }
 
   .sos-btn {
-    @apply bg-gradient-to-r from-[#2979ff]/20 to-[#2979ff]/10 text-[#2979ff] border border-[#2979ff]/50 px-6 py-3 rounded-xl font-bold tracking-wider text-xs uppercase transition-all duration-300 hover:from-[#2979ff]/40 hover:to-[#2979ff]/20 hover:shadow-[0_0_20px_rgba(41,121,255,0.4)] hover:border-[#2979ff] active:scale-95;
+    @apply bg-[#1A237E] text-white px-6 py-3 rounded-xl font-semibold tracking-wide text-xs uppercase transition-all duration-300 hover:bg-[#3949AB] hover:shadow-lg active:scale-95;
   }
 
   .sos-btn-secondary {
-    @apply bg-[#1a2535]/50 text-gray-400 border border-[#1e3050] px-6 py-3 rounded-xl font-bold tracking-wider text-xs uppercase transition-all duration-300 hover:bg-[#1a2535] hover:text-gray-200 hover:border-[#2979ff]/30 active:scale-95;
+    @apply bg-[#F0F2F5] text-[#5A6070] border border-[#DEE2E6] px-6 py-3 rounded-xl font-semibold tracking-wide text-xs uppercase transition-all duration-300 hover:bg-[#E9ECEF] hover:text-[#1A1A2E] active:scale-95;
   }
 
   .sos-input-area {
-    @apply flex gap-3 p-3 bg-[#06101c]/80 border border-[#1e3050] rounded-2xl backdrop-blur-lg;
+    @apply flex gap-3 p-4 bg-white border border-[#DEE2E6] rounded-2xl shadow-[0_4px_20px_rgba(0,0,0,0.05)];
   }
 
-  /* ── Coordinate Display — High Contrast for Radio Readout ───────────── */
+  /* ── Coordinate Display ──────────────────────────────────────────────── */
   .coord-display {
-    @apply bg-[#0a1624] border-2 border-[#2979ff]/40 rounded-xl p-4;
+    @apply bg-[#F0F2F5] border border-[#DEE2E6] rounded-xl p-4;
   }
 
   .coord-readout {
-    @apply bg-[#0a1420] border-2 border-[#f5c518]/60 rounded-xl p-4 shadow-[0_0_20px_rgba(245,197,24,0.15)];
-    background: linear-gradient(135deg, #0a1420 0%, #0d1a2e 100%);
+    @apply bg-white border-2 border-[#FFD700]/60 rounded-xl p-4 shadow-[0_4px_16px_rgba(255,215,0,0.1)];
   }
 
   /* ── Notification Toast ──────────────────────────────────────────────── */
   .notification-toast {
     @apply fixed top-20 right-6 z-[9000] max-w-md;
-    @apply bg-[#0d1f35] border-2 border-[#ff2d2d]/50 rounded-xl p-4 backdrop-blur-lg;
-    @apply shadow-[0_0_30px_rgba(255,45,45,0.3)];
+    @apply bg-white border border-[#DEE2E6] border-l-4 border-l-[#1A237E] rounded-xl p-4;
+    @apply shadow-[0_8px_32px_rgba(0,0,0,0.12)];
     animation: toast-slide-in 0.5s cubic-bezier(0.16, 1, 0.3, 1);
-  }
-}
-
-@layer utilities {
-  .scanline {
-    background-image: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.1) 2px, rgba(0,0,0,0.1) 4px);
   }
 }
 
@@ -150,4 +150,10 @@
     opacity: 1;
     transform: translateX(0);
   }
+}
+
+/* Aadhaar green glow */
+.aadhaar-valid {
+  box-shadow: 0 0 12px rgba(0, 98, 65, 0.35);
+  border-color: #006241 !important;
 }

@@ -39,7 +39,7 @@ from agents import run_crew_and_dispatch, simulate_vip_bribe
 from priority_engine import engine as priority_engine
 
 # ── Configurable Admission Delay ──────────────────────────────────────────────
-ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "600"))
+ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
 
 # ── App Setup ─────────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -143,7 +143,7 @@ class ChatbotSOSIn(BaseModel):
     victim_count:    int = Field(..., ge=1)
     lat:             float
     lon:             float
-    flood_level:     int = Field(..., ge=1, le=3)  # 1=Ankle, 2=Waist, 3=Overhead
+    flood_level:     int = Field(..., ge=1, le=5)  # 1=Ankle, 2=Waist, 3=Overhead, 4=Isolation, 5=Collapse
     hazards:         list[str] = []  # ["Fire Hazards", "Electrical Shortages", "Sewage Contamination"]
     extra_comments:  Optional[str] = None
 

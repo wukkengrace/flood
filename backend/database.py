@@ -18,6 +18,201 @@ def get_connection():
     return conn
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# SCHEMA MIGRATIONS — handles existing databases idempotently
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _apply_schema_migrations(conn):
+    """
+    Apply schema migrations for existing databases. Idempotent.
+    Handles column additions, CHECK constraint upgrades, and column renames.
+    Called after executescript() in init_db().
+    """
+    def _has_column(table, column):
+        cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return any(c[1] == column for c in cols)
+
+    def _has_table(table):
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() is not None
+
+    # Temporarily disable FK checks for migration safety
+    conn.execute("PRAGMA foreign_keys=OFF")
+
+    # ── Migration A: victims table ────────────────────────────────────────────
+    #   - Rename placed_at (DATETIME) → admission_time
+    #   - Add placed_at (TEXT) for resource name
+    #   - Add rescue_unit (TEXT) for rescue unit name
+    #   - Add 'Deferred' to status CHECK constraint
+    if _has_table('victims'):
+        needs_recreate = False
+
+        # Check if old placed_at (DATETIME) needs renaming to admission_time
+        if _has_column('victims', 'placed_at') and not _has_column('victims', 'admission_time'):
+            needs_recreate = True
+
+        # Check if 'Deferred' is already allowed in status CHECK
+        if not needs_recreate:
+            try:
+                conn.execute("SAVEPOINT _mig_test_v")
+                conn.execute("INSERT INTO victims (incident_id, status) VALUES (-999, 'Deferred')")
+                conn.execute("DELETE FROM victims WHERE incident_id = -999")
+                conn.execute("RELEASE _mig_test_v")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK TO _mig_test_v")
+                except Exception:
+                    pass
+                needs_recreate = True
+
+        if needs_recreate:
+            try:
+                has_old_placed_at = _has_column('victims', 'placed_at') and not _has_column('victims', 'admission_time')
+
+                conn.execute("ALTER TABLE victims RENAME TO _victims_old")
+                conn.execute("""
+                    CREATE TABLE victims (
+                        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                        incident_id         INTEGER NOT NULL,
+                        name                TEXT,
+                        phone               TEXT,
+                        aadhar_id           TEXT,
+                        gender              TEXT    CHECK(gender IN ('Male','Female','Child')),
+                        needs_medical       INTEGER DEFAULT 0,
+                        is_lgbtq            INTEGER DEFAULT 0,
+                        is_disability       INTEGER DEFAULT 0,
+                        severity            TEXT    DEFAULT 'Low' CHECK(severity IN ('Critical','High','Medium','Low')),
+                        status              TEXT    DEFAULT 'Reported' CHECK(status IN
+                                                ('Reported','Evacuated','In_Transit','Admitted','Sheltered','Deferred')),
+                        assigned_resource_id INTEGER,
+                        admission_time      DATETIME,
+                        placed_at           TEXT,
+                        rescue_unit         TEXT,
+                        FOREIGN KEY (incident_id) REFERENCES incidents(id),
+                        FOREIGN KEY (assigned_resource_id) REFERENCES resources(id)
+                    )
+                """)
+
+                if has_old_placed_at:
+                    # Old placed_at (DATETIME) → admission_time, new placed_at (TEXT) starts empty
+                    conn.execute("""
+                        INSERT INTO victims (id, incident_id, name, phone, aadhar_id, gender,
+                            needs_medical, is_lgbtq, is_disability, severity, status,
+                            assigned_resource_id, admission_time)
+                        SELECT id, incident_id, name, phone, aadhar_id, gender,
+                            needs_medical, is_lgbtq, is_disability, severity, status,
+                            assigned_resource_id, placed_at
+                        FROM _victims_old
+                    """)
+                else:
+                    # admission_time may already exist — copy common columns dynamically
+                    src_cols = [c[1] for c in conn.execute("PRAGMA table_info(_victims_old)").fetchall()]
+                    target_cols = ['id','incident_id','name','phone','aadhar_id','gender',
+                                   'needs_medical','is_lgbtq','is_disability','severity','status',
+                                   'assigned_resource_id','admission_time','placed_at','rescue_unit']
+                    common = [c for c in src_cols if c in target_cols]
+                    cols_str = ', '.join(common)
+                    conn.execute(f"INSERT INTO victims ({cols_str}) SELECT {cols_str} FROM _victims_old")
+
+                conn.execute("DROP TABLE _victims_old")
+                print("[Migration] victims table upgraded (Deferred status, admission_time, placed_at, rescue_unit)")
+            except Exception as e:
+                print(f"[Migration] victims migration failed: {e}")
+                try:
+                    conn.execute("DROP TABLE IF EXISTS victims")
+                    conn.execute("ALTER TABLE _victims_old RENAME TO victims")
+                except Exception:
+                    pass
+        else:
+            # Table CHECK is fine — just add missing columns
+            for col, defn in [
+                ("admission_time", "DATETIME"),
+                ("placed_at", "TEXT"),
+                ("rescue_unit", "TEXT"),
+            ]:
+                if not _has_column('victims', col):
+                    try:
+                        conn.execute(f"ALTER TABLE victims ADD COLUMN {col} {defn}")
+                    except Exception:
+                        pass
+
+    # ── Migration B: incidents table ──────────────────────────────────────────
+    if _has_table('incidents'):
+        for col, defn in [
+            ("paused_by_override", "INTEGER DEFAULT 0"),
+            ("displaced_by_id", "INTEGER DEFAULT NULL"),
+            ("assigned_resource_id", "INTEGER DEFAULT NULL"),
+        ]:
+            if not _has_column('incidents', col):
+                try:
+                    conn.execute(f"ALTER TABLE incidents ADD COLUMN {col} {defn}")
+                except Exception:
+                    pass
+
+    # ── Migration C: rescue_unit_assignments ──────────────────────────────────
+    if _has_table('rescue_unit_assignments'):
+        if not _has_column('rescue_unit_assignments', 'rescue_unit_name'):
+            try:
+                conn.execute("ALTER TABLE rescue_unit_assignments ADD COLUMN rescue_unit_name TEXT")
+            except Exception:
+                pass
+
+    # ── Migration D: dispatch_events CHECK constraint ─────────────────────────
+    #   Add 'PAUSED_BY_OVERRIDE' and 'RESUMED_FROM_OVERRIDE' event types
+    if _has_table('dispatch_events'):
+        needs_events_recreate = False
+        try:
+            conn.execute("SAVEPOINT _mig_test_de")
+            conn.execute("INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, 'PAUSED_BY_OVERRIDE', 'migration_test')")
+            conn.execute("DELETE FROM dispatch_events WHERE incident_id = -999")
+            conn.execute("RELEASE _mig_test_de")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK TO _mig_test_de")
+            except Exception:
+                pass
+            needs_events_recreate = True
+
+        if needs_events_recreate:
+            try:
+                conn.execute("ALTER TABLE dispatch_events RENAME TO _dispatch_events_old")
+                conn.execute("""
+                    CREATE TABLE dispatch_events (
+                        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                        incident_id INTEGER NOT NULL,
+                        unit_id     INTEGER,
+                        event_type  TEXT    CHECK(event_type IN
+                                        ('UNIT_ASSIGNED','DISPATCHED','RESCUE_COMPLETE',
+                                         'VICTIM_PLACED','UNIT_RETURNED','FRAUD_ALERT',
+                                         'VIP_BLOCKED','ULTRA_PRIORITY','TRIAGE_COMPLETE','OVERRIDE',
+                                         'ADMISSION_START','ADMISSION_COMPLETE','SHELTER_FALLBACK',
+                                         'PAUSED_BY_OVERRIDE','RESUMED_FROM_OVERRIDE')),
+                        message     TEXT    NOT NULL,
+                        timestamp   DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (incident_id) REFERENCES incidents(id)
+                    )
+                """)
+                # Copy existing rows (only those with valid event types in new schema)
+                conn.execute("""
+                    INSERT INTO dispatch_events (id, incident_id, unit_id, event_type, message, timestamp)
+                    SELECT id, incident_id, unit_id, event_type, message, timestamp
+                    FROM _dispatch_events_old
+                """)
+                conn.execute("DROP TABLE _dispatch_events_old")
+                print("[Migration] dispatch_events upgraded (added PAUSED_BY_OVERRIDE, RESUMED_FROM_OVERRIDE)")
+            except Exception as e:
+                print(f"[Migration] dispatch_events migration failed: {e}")
+                try:
+                    conn.execute("DROP TABLE IF EXISTS dispatch_events")
+                    conn.execute("ALTER TABLE _dispatch_events_old RENAME TO dispatch_events")
+                except Exception:
+                    pass
+
+    # Re-enable FK checks
+    conn.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db():
     """Create all tables if they don't exist yet."""
     conn = get_connection()
@@ -111,7 +306,10 @@ def init_db():
         timestamp       DATETIME DEFAULT CURRENT_TIMESTAMP,
         status          TEXT DEFAULT 'Pending'
                             CHECK(status IN ('Pending','Triage_Complete',
-                                             'Dispatched','Rescue_Complete','Resolved'))
+                                             'Dispatched','Rescue_Complete', 'PAUSED_BY_OVERRIDE', 'In_Transit', 'Resolved')),
+        displaced_by_id INTEGER DEFAULT NULL,
+        paused_by_override INTEGER DEFAULT 0,
+        assigned_resource_id INTEGER DEFAULT NULL
     );
 
     -- ── 5. VICTIMS (Individual Tracking) ────────────────────────────────────
@@ -127,9 +325,11 @@ def init_db():
         is_disability       INTEGER DEFAULT 0,
         severity            TEXT    DEFAULT 'Low' CHECK(severity IN ('Critical','High','Medium','Low')),
         status              TEXT    DEFAULT 'Reported' CHECK(status IN
-                                ('Reported','Evacuated','In_Transit','Admitted','Sheltered')),
+                                ('Reported','Evacuated','In_Transit','Admitted','Sheltered','Deferred')),
         assigned_resource_id INTEGER,
-        placed_at           DATETIME,
+        admission_time      DATETIME,
+        placed_at           TEXT,
+        rescue_unit         TEXT,
         FOREIGN KEY (incident_id) REFERENCES incidents(id),
         FOREIGN KEY (assigned_resource_id) REFERENCES resources(id)
     );
@@ -148,6 +348,7 @@ def init_db():
         distance_km         REAL,
         status              TEXT DEFAULT 'Assigned' CHECK(status IN
                                 ('Assigned','Dispatched','Rescue_Complete','Returned')),
+        rescue_unit_name    TEXT,
         FOREIGN KEY (incident_id) REFERENCES incidents(id),
         FOREIGN KEY (unit_id) REFERENCES rescue_units(id)
     );
@@ -161,7 +362,8 @@ def init_db():
                         ('UNIT_ASSIGNED','DISPATCHED','RESCUE_COMPLETE',
                          'VICTIM_PLACED','UNIT_RETURNED','FRAUD_ALERT',
                          'VIP_BLOCKED','ULTRA_PRIORITY','TRIAGE_COMPLETE','OVERRIDE',
-                         'ADMISSION_START','ADMISSION_COMPLETE','SHELTER_FALLBACK')),
+                         'ADMISSION_START','ADMISSION_COMPLETE','SHELTER_FALLBACK',
+                         'PAUSED_BY_OVERRIDE','RESUMED_FROM_OVERRIDE')),
         message     TEXT    NOT NULL,
         timestamp   DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (incident_id) REFERENCES incidents(id)
@@ -202,6 +404,9 @@ def init_db():
         flagged_at  DATETIME DEFAULT CURRENT_TIMESTAMP
     );
     """)
+
+    # Apply migrations for existing databases (idempotent)
+    _apply_schema_migrations(conn)
 
     conn.commit()
     conn.close()

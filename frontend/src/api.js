@@ -44,21 +44,23 @@ export const FLOOD_LABELS = {
   1: "Level 1: Ankle — Water is low; watch for hidden drains",
   2: "Level 2: Waist — Deep/strong water; dangerous to move",
   3: "Level 3: Overhead — Ground floor submerged; roof/upper floor",
+  4: "Level 4: Total Isolation — Completely cut off; needs helicopter airlift",
+  5: "Level 5: Bridge/Road Collapse — Infrastructure destroyed; Army rescue needed",
 };
 
 export const SEVERITY_COLOR = {
-  Critical: "text-[#ff2d2d] border-[#ff2d2d]/60 bg-[#ff2d2d]/10 font-bold",
-  High: "text-[#ff8c00] border-[#ff8c00]/60 bg-[#ff8c00]/10",
-  Medium: "text-[#f5c518] border-[#f5c518]/60 bg-[#f5c518]/10",
-  Low: "text-[#00e676] border-[#00e676]/60 bg-[#00e676]/10",
+  Critical: "text-[#D32F2F] border-[#D32F2F]/40 bg-[#D32F2F]/8 font-bold",
+  High: "text-[#E65100] border-[#E65100]/40 bg-[#E65100]/8",
+  Medium: "text-[#F57F17] border-[#F57F17]/40 bg-[#F57F17]/8",
+  Low: "text-[#2E7D32] border-[#2E7D32]/40 bg-[#2E7D32]/8",
 };
 
 export const DECISION_COLOR = {
-  APPROVED: "text-[#00e676] border-[#00e676]/60 bg-[#00e676]/10",
-  REJECTED: "text-[#ff2d2d] border-[#ff2d2d]/60 bg-[#ff2d2d]/10",
-  REDIRECTED: "text-[#f5c518] border-[#f5c518]/60 bg-[#f5c518]/10",
-  VIP_BLOCKED: "text-[#bf00ff] border-[#bf00ff]/60 bg-[#bf00ff]/10",
-  FRAUD_ALERT: "text-[#ff2d2d] border-[#ff2d2d]/60 bg-[#ff2d2d]/10",
-  OVERRIDE: "text-[#ff8c00] border-[#ff8c00]/60 bg-[#ff8c00]/10",
-  CONSENSUS: "text-[#2979ff] border-[#2979ff]/60 bg-[#2979ff]/10",
+  APPROVED: "text-[#006241] border-[#006241]/40 bg-[#006241]/8",
+  REJECTED: "text-[#D32F2F] border-[#D32F2F]/40 bg-[#D32F2F]/8",
+  REDIRECTED: "text-[#F57F17] border-[#F57F17]/40 bg-[#F57F17]/8",
+  VIP_BLOCKED: "text-[#7B1FA2] border-[#7B1FA2]/40 bg-[#7B1FA2]/8",
+  FRAUD_ALERT: "text-[#D32F2F] border-[#D32F2F]/40 bg-[#D32F2F]/8",
+  OVERRIDE: "text-[#E65100] border-[#E65100]/40 bg-[#E65100]/8",
+  CONSENSUS: "text-[#1A237E] border-[#1A237E]/40 bg-[#1A237E]/8",
 };

@@ -12,8 +12,8 @@ v2.0 Changes:
 Evaluates every new incident through:
   1. Priority Score (S) — Medical, Hazard, Vulnerability, Environment
   2. Density Coefficient (alpha=0.25) — prevents mass-stable overriding single-critical
-  3. Logistical Sunk Cost (Ci) — prevents disrupting near-complete missions
-  4. Distance-Based Flexibility — offset for units near a rescue center
+  3. Residual Cost (Ci) — score-based cost of displacing active missions
+  4. Distance-Based Flexibility (100m–5km) — offset for units near a rescue center
   5. Multi-Agent Consensus (20%) — blended agent agreement score
   6. Tie-Breaker — Raw Score resolves equal capped-score conflicts
 """
@@ -34,16 +34,34 @@ class PriorityOverrideSystem:
     """
     Sentinel Override Engine v2.0: Medical-dominant priority scoring.
 
-    Logic:
-    1. Priority Score (S): (60 * M_agg) + (40 * H) + (30 * V) + (20 * E)
-       - Capped at 150.0 for standard logic.
-       - Raw Score (R) is maintained for tie-breaking.
-    2. Multi-Agent Consensus: S_final = S_base × 0.80 + S_consensus × 0.20
-    3. Medical Aggregate (M_agg): M_highest + (Sum of others * 0.25)
-    4. LGBTQIA+: 0 priority points. Used only for shelter routing by Local Liaison.
-    5. Vulnerability: Only Disability Access counts (1.0).
-    6. Residual Cost (Ci): (S_active * (1 - P)) + 40 - (Distance Offset)
-    7. Progress Lock: If P > 0.70, Ci = infinity.
+    ── 1. Priority Score (S) ──────────────────────────────────────────────
+    S = (60 × M_agg) + (40 × H) + (30 × V) + (20 × E)
+      - Capped at 150.0 for standard logic.
+      - Raw Score (R) is maintained uncapped for the High-Catastrophe
+        Tie-Breaker (e.g. 4 vs 9 critical patients both cap at 150).
+
+    ── 2. Density Coefficient (α = 0.25) ──────────────────────────────────
+    M_agg = M_highest + Σ(others) × 0.25
+      - The most severe patient counts for 100% of their value.
+      - Every additional patient counts for only 25%.
+      - Ensures 100 stable patients don't drown out 1 critical.
+
+    ── 3. Residual Cost (Ci) — Active Mission Protection ──────────────────
+    Ci = S_active + Δ − Distance_Offset
+      - Inertia Delta (Δ = +40): baseline penalty to prevent priority
+        churning (switching back and forth between nearly equal cases).
+      - Override succeeds only when S_new > Σ(Ci).
+
+    ── 4. Distance-Based Flexibility (100m – 5km) ────────────────────────
+      - Near  (≤100m):   30-point cost discount (low disruption cost).
+      - Mid   (~2.5km):  ~15-point discount.
+      - Far   (≥5km):    0 discount (full protection).
+
+    ── 5. LGBTQIA+ ────────────────────────────────────────────────────────
+    0 priority points.  Used only for shelter routing by Local Liaison.
+
+    ── 6. Vulnerability ───────────────────────────────────────────────────
+    Only Disability Access / High-Risk groups score (1.0).
     """
 
     def __init__(self, alpha=0.25, max_proximity_offset=30, consensus_weight=0.20):
@@ -54,29 +72,48 @@ class PriorityOverrideSystem:
             "environment": 20,
         }
         self.alpha = alpha
-        self.delta = 40
-        self.progress_limit = 0.70
+        self.delta = 40          # Inertia Delta — anti-churning penalty
         self.max_score_cap = 150.0
         self.consensus_weight = consensus_weight
 
-        self.min_dist = 100
-        self.max_dist = 5000
-        self.max_offset = max_proximity_offset
+        # Distance-Based Flexibility range
+        self.min_dist = 100      # metres — max flexibility threshold
+        self.max_dist = 5000     # metres — zero flexibility threshold
+        self.max_offset = max_proximity_offset  # max discount (30 pts)
 
+        # ── Hazard Type (H) ──────────────────────────────────────────────
+        # Fire (1.0), Electricity (0.9), Flood (0.6), Sewage (0.2)
         self.MAP_H = {
-            "fire": 1.0, "electricity": 0.9, "electrical": 0.9,
-            "flood": 0.6, "sewage": 0.4, "road": 0.5, "tree": 0.3, "other": 0.3,
+            "fire": 1.0,
+            "electricity": 0.9, "electrical": 0.9,
+            "flood": 0.6,
+            "sewage": 0.2,
+            "road": 0.5,
+            "tree": 0.3,
+            "other": 0.3,
         }
-        # Updated medical mapping per spec
+
+        # ── Medical Severity (M) ────────────────────────────────────────
+        # Critical (1.0), Serious (0.5), Stable (0.1)
         self.MAP_M = {
-            "critical": 1.0, "high": 0.7, "medium": 0.4, "low": 0.1,
-            "serious": 0.7, "stable": 0.1,  # legacy compat
+            "critical": 1.0,
+            "serious": 0.5, "high": 0.5,       # High = Serious
+            "medium": 0.3,                       # Intermediate (system-level)
+            "stable": 0.1, "low": 0.1,           # Low = Stable
         }
-        # LGBTQIA+ = 0 points. Only Disability Access scores.
+
+        # ── Vulnerability (V) ───────────────────────────────────────────
+        # High-Risk (1.0) vs Standard (0.0).  LGBTQIA+ = 0 points.
         self.MAP_V = {"disability": 1.0, "high_risk": 1.0, "standard": 0.0}
+
+        # ── Environment (E) ─────────────────────────────────────────────
+        # Relief Camp (1.0) vs Single Household (0.2)
         self.MAP_E = {"camp": 1.0, "home": 0.2}
 
     # ── Distance Offset ───────────────────────────────────────────────────────
+    #  Near (100m) → 30-point discount
+    #  Mid  (2.5km) → ~15-point discount
+    #  Far  (5km+) → 0 discount
 
     def calculate_distance_offset(self, distance_m: float) -> float:
         if distance_m <= self.min_dist:
@@ -87,6 +124,8 @@ class PriorityOverrideSystem:
         return round(self.max_offset * (1 - ratio), 2)
 
     # ── Priority Score ────────────────────────────────────────────────────────
+    #  S = (60 × M_agg) + (40 × H) + (30 × V) + (20 × E)
+    #  M_agg = M_highest + Σ(others) × α     (Density Coefficient)
 
     def calculate_priority_score(
         self, hazard_type: str, medical_tags: list, is_vulnerable: str, env_type: str
@@ -129,25 +168,27 @@ class PriorityOverrideSystem:
         return round(min(s_final, self.max_score_cap), 2)
 
     # ── Residual Cost ─────────────────────────────────────────────────────────
+    #  Ci = S_active + Δ − Distance_Offset
+    #  No progress factor — a mission's value does not decay over time.
 
     def calculate_residual_cost(
         self,
         score: float,
-        progress: float,
         raw_score: float = None,
         distance_m: float = 5000,
     ) -> tuple[float, float, float]:
-        """Returns (cost, raw_cost, offset). Infinity if mission > 70% complete."""
-        progress = max(0.0, min(1.0, progress))
-        if progress > self.progress_limit:
-            return float("inf"), float("inf"), 0.0
-
+        """
+        Returns (cost, raw_cost, offset).
+        Ci = S_active + delta − distance_offset.
+        The Inertia Delta (+40) prevents priority churning between
+        nearly equal incidents.
+        """
         offset = self.calculate_distance_offset(distance_m)
         effective_delta = self.delta - offset
 
-        cost = round((score * (1 - progress)) + effective_delta, 2)
+        cost = round(score + effective_delta, 2)
         base_raw = raw_score if raw_score is not None else score
-        raw_cost = round((base_raw * (1 - progress)) + effective_delta, 2)
+        raw_cost = round(base_raw + effective_delta, 2)
         return cost, raw_cost, offset
 
     # ── Fleet-Specific Override Gate ──────────────────────────────────────────
@@ -173,8 +214,14 @@ class PriorityOverrideSystem:
 
     def evaluate_multi_override(self, new_incident: dict, active_missions: list) -> dict:
         """
-        Determines if new_incident should override one or more active missions.
-        Now includes fleet-specific gate check.
+        Determines if new_incident should override active missions
+        for the same fleet type.
+
+        Override Rule:  S_new > Σ(Ci)
+          where Ci = S_active + Δ − Distance_Offset for each active mission.
+
+        High-Catastrophe Tie-Breaker:
+          If capped scores are equal, raw scores are compared.
         """
         s_new, raw_new = self.calculate_priority_score(
             new_incident.get("hazard", "other"),
@@ -190,25 +237,25 @@ class PriorityOverrideSystem:
         for m in active_missions:
             cost, raw_cost, offset = self.calculate_residual_cost(
                 m["score"],
-                m["progress"],
                 m.get("raw_score"),
                 m.get("distance_m", 5000),
             )
             total_cost += cost
             total_raw_cost += raw_cost
             mission_details.append({
-                "cost": cost if cost != float("inf") else "∞",
+                "score": m["score"],
+                "cost": cost,
                 "offset": offset,
-                "locked": cost == float("inf"),
             })
 
+        # Standard comparison + raw-score tie-breaker
         override_approved = s_new > total_cost or raw_new > total_raw_cost
 
         return {
             "s_new": s_new,
             "raw_new": raw_new,
-            "total_residual_cost": round(total_cost, 2) if total_cost != float("inf") else "∞",
-            "total_raw_residual_cost": round(total_raw_cost, 2) if total_raw_cost != float("inf") else "∞",
+            "total_residual_cost": round(total_cost, 2),
+            "total_raw_residual_cost": round(total_raw_cost, 2),
             "override_approved": override_approved,
             "mission_details": mission_details,
             "legal_basis": DM_ACT_CITATIONS["override"] if override_approved else DM_ACT_CITATIONS["priority_dispatch"],
@@ -253,10 +300,10 @@ if __name__ == "__main__":
     # Test medical-dominant scoring
     print("\n--- Score Tests ---")
     tests = [
-        ("Critical flood", "flood", ["critical"], "disability", "camp"),
-        ("High fire", "fire", ["high"], "standard", "home"),
-        ("Medium sewage", "sewage", ["medium"], "standard", "camp"),
-        ("Low other", "other", ["low"], "standard", "home"),
+        ("Critical flood",  "flood",  ["critical"], "disability", "camp"),
+        ("Serious fire",    "fire",   ["serious"],  "standard",   "home"),
+        ("Medium sewage",   "sewage", ["medium"],   "standard",   "camp"),
+        ("Stable other",    "other",  ["stable"],   "standard",   "home"),
     ]
     for label, h, m, v, e in tests:
         score, raw = sys.calculate_priority_score(h, m, v, e)
@@ -269,3 +316,9 @@ if __name__ == "__main__":
     final = sys.score_with_consensus(base, consensus)
     print(f"  Base={base}, Consensus={consensus}, Final={final} (expected: {base*0.8 + consensus*0.2})")
 
+    # Test residual cost
+    print("\n--- Residual Cost (no progress) ---")
+    cost, raw_cost, offset = sys.calculate_residual_cost(score=100.0, distance_m=2500)
+    print(f"  Score=100, Dist=2.5km: Cost={cost}, Offset={offset}")
+    cost2, _, offset2 = sys.calculate_residual_cost(score=100.0, distance_m=100)
+    print(f"  Score=100, Dist=100m:  Cost={cost2}, Offset={offset2}")
