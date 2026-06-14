@@ -344,7 +344,7 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
             "SELECT COUNT(*) FROM victims WHERE incident_id=?", (incident_id,)
         ).fetchone()[0]
         conn.execute(
-            "UPDATE rescue_unit_assignments SET victims_rescued=? WHERE incident_id=? AND status IN ('Dispatched','Rescue_Complete')",
+            "UPDATE rescue_unit_assignments SET victims_rescued=? WHERE incident_id=? AND status IN ('Dispatched','Rescue_Complete','Returned')",
             (total_rescued, incident_id)
         )
     conn.commit()
@@ -357,12 +357,38 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
     return True
 
 
+def _safe_release_unit(unit_id: int, incident_id: int, assignment_id: int = None):
+    """
+    Best-effort recovery so a failed/stranded mission thread can never hold a
+    unit hostage. Only releases the unit if it is STILL Deployed for THIS
+    incident, so we never yank a unit that was already reassigned to another.
+    """
+    try:
+        conn = get_connection()
+        conn.execute(
+            "UPDATE rescue_units SET status='Available', current_incident_id=NULL "
+            "WHERE id=? AND status='Deployed' AND current_incident_id=?",
+            (unit_id, incident_id)
+        )
+        if assignment_id is not None:
+            conn.execute(
+                "UPDATE rescue_unit_assignments SET status='Returned', returned_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND status NOT IN ('Returned')",
+                (assignment_id,)
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int,
                                eta_min: float, resource_id: int, push_sse):
     """
-    v2.0: Auto-simulate rescue complete after ETA, then run 10-minute admission.
-    Fleet unit returns to Available INSTANTLY after victim pickup (unless interrupted).
-    Resource capacity decrements ONLY after admission delay.
+    Auto-simulate rescue pickup after ETA. The fleet unit returns to Available
+    IMMEDIATELY after pickup and the pending queue is drained right away; the
+    hospital/shelter admission then runs as an independent phase that holds no
+    boat and only decrements bed capacity when it completes.
     """
     # Persist the resource intention to DB so it survives preemptions
     conn_r = get_connection()
@@ -371,89 +397,91 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
     conn_r.close()
 
     def _complete():
-        # Fast simulation wait for rescue pickup
-        time.sleep(2)
+        try:
+            # Fast simulation wait for rescue pickup
+            time.sleep(2)
 
-        # ── Step 1: Rescue complete — pick up victims ─────────────────────
-        conn = get_connection()
-        conn.execute(
-            """UPDATE rescue_unit_assignments
-               SET status='Rescue_Complete', rescue_completed_at=CURRENT_TIMESTAMP
-               WHERE id=?""",
-            (assignment_id,)
-        )
-        # Conditional update: don't overwrite PAUSED_BY_OVERRIDE if override happened
-        # during the 2s rescue simulation window
-        conn.execute(
-            "UPDATE incidents SET status='Rescue_Complete' WHERE id=? AND status='Dispatched'",
-            (incident_id,)
-        )
-        # Check if incident was paused by override while we were simulating rescue
-        paused_check = conn.execute(
-            "SELECT status FROM incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-        was_paused_during_rescue = (
-            dict(paused_check)["status"] == "PAUSED_BY_OVERRIDE" if paused_check else False
-        )
-        conn.commit()
-        conn.close()
+            # ── Step 1: Rescue complete — pick up victims ─────────────────────
+            conn = get_connection()
+            conn.execute(
+                """UPDATE rescue_unit_assignments
+                   SET status='Rescue_Complete', rescue_completed_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (assignment_id,)
+            )
+            # Conditional update: don't overwrite PAUSED_BY_OVERRIDE if override happened
+            # during the 2s rescue simulation window
+            conn.execute(
+                "UPDATE incidents SET status='Rescue_Complete' WHERE id=? AND status='Dispatched'",
+                (incident_id,)
+            )
+            paused_check = conn.execute(
+                "SELECT status FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            was_paused_during_rescue = (
+                dict(paused_check)["status"] == "PAUSED_BY_OVERRIDE" if paused_check else False
+            )
+            conn.commit()
+            conn.close()
 
-        if was_paused_during_rescue:
-            # Thread exits — resumption handled by _restart_admission_for_paused
-            push_sse(f"[Override] Incident #{incident_id} was paused during rescue simulation — thread exiting.")
-            return
+            if was_paused_during_rescue:
+                # Unit was reassigned to the overriding incident; nothing to free here.
+                push_sse(f"[Override] Incident #{incident_id} was paused during rescue simulation — thread exiting.")
+                return
 
-        # Set victims to In-Transit
-        _place_victims_in_transit(incident_id)
+            # Set victims to In-Transit
+            _place_victims_in_transit(incident_id)
+            _log_dispatch_event(incident_id, "RESCUE_COMPLETE",
+                                f"Rescue unit #{unit_id} confirmed victim pickup.", unit_id)
+            push_sse(f"[Rescue Complete] Unit #{unit_id} confirmed pickup — victims now In-Transit.")
 
-        _log_dispatch_event(incident_id, "RESCUE_COMPLETE",
-                            f"Rescue unit #{unit_id} confirmed victim pickup.", unit_id)
-        push_sse(f"[Rescue Complete] Unit #{unit_id} confirmed pickup — victims now In-Transit.")
+            # ── Step 2: Boat returns NOW — decoupled from hospital admission ───
+            #    The unit drops victims and is immediately Available again. It must
+            #    NOT idle for the whole admission timer — that starves the fleet and
+            #    looks like a deadlock. Hospital check-in (Step 4) holds no boat.
+            conn = get_connection()
+            conn.execute(
+                "UPDATE rescue_unit_assignments SET status='Returned', returned_at=CURRENT_TIMESTAMP WHERE id=?",
+                (assignment_id,)
+            )
+            conn.execute(
+                """UPDATE rescue_units SET status='Available', current_incident_id=NULL,
+                   sorties_completed=sorties_completed+1 WHERE id=?""",
+                (unit_id,)
+            )
+            conn.commit()
+            conn.close()
+            _log_dispatch_event(incident_id, "UNIT_RETURNED",
+                                f"Unit #{unit_id} returned to base after pickup — Available for next mission.", unit_id)
+            push_sse(f"[Unit Returned] Unit #{unit_id} back at base — Available for next mission.")
 
-        # ── Step 2: Start admission simulation (10-minute delay) ──────────
-        # Fleet unit stays with victims (Deployed) until admission completes
-        completed = _complete_admission(incident_id, resource_id, push_sse)
-        
-        if not completed:
-            # Sleep was interrupted by override event. Abandon thread cleanly.
-            return
+            # ── Step 3: The freed unit immediately drains the pending queue ────
+            _dispatch_pending_by_priority(unit_id, push_sse)
 
-        # ── Step 3: Fleet unit returns as the incident resolves ──────────
-        time.sleep(1)
-        conn = get_connection()
-        conn.execute(
-            """UPDATE rescue_unit_assignments SET status='Returned', returned_at=CURRENT_TIMESTAMP WHERE id=?""",
-            (assignment_id,)
-        )
-        conn.execute(
-            """UPDATE rescue_units SET status='Available', current_incident_id=NULL,
-               sorties_completed=sorties_completed+1 WHERE id=?""",
-            (unit_id,)
-        )
-        conn.commit()
-        conn.close()
+            # ── Step 4: Hospital/shelter admission runs independently ──────────
+            #    (no boat held; only decrements beds when it completes)
+            completed = _complete_admission(incident_id, resource_id, push_sse)
+            if not completed:
+                # Admission preempted by override; resumption handled elsewhere.
+                return
 
-        _log_dispatch_event(incident_id, "UNIT_RETURNED",
-                            f"Unit #{unit_id} returned to base — Available for next mission.", unit_id)
-        push_sse(f"[Unit Returned] Unit #{unit_id} back at base — Available for next mission.")
+            # ── Step 5: Mark incident Resolved ────────────────────────────────
+            conn = get_connection()
+            conn.execute(
+                "UPDATE incidents SET status='Resolved' WHERE id=? AND status='Rescue_Complete'",
+                (incident_id,)
+            )
+            conn.commit()
+            conn.close()
 
-        # ── Step 4: Mark incident Resolved (admission completed, not preempted) ──
-        #    _complete_admission already returned True above, so this incident
-        #    finished its full timer. Guard on Rescue_Complete so a concurrent
-        #    override can't be clobbered.
-        conn = get_connection()
-        conn.execute(
-            "UPDATE incidents SET status='Resolved' WHERE id=? AND status='Rescue_Complete'",
-            (incident_id,)
-        )
-        conn.commit()
-        conn.close()
-
-        # ── Step 5: Auto-resume any incidents this one displaced ──────────
-        _resume_paused_incidents(incident_id, push_sse)
-
-        # ── Step 6: Priority queue — dispatch highest-priority pending incident
-        _dispatch_pending_by_priority(unit_id, push_sse)
+            # ── Step 6: Auto-resume any incidents this one displaced ──────────
+            _resume_paused_incidents(incident_id, push_sse)
+        except Exception as e:
+            # Never strand the unit on a transient error (e.g. SQLite "database is
+            # locked"): release it if it's still tied to this incident, and log.
+            _safe_release_unit(unit_id, incident_id, assignment_id)
+            push_sse(f"[ERROR] Mission thread for Incident #{incident_id} failed: {str(e)[:160]}. Unit #{unit_id} released.")
+            print(f"[LIFECYCLE ERROR] Incident #{incident_id}, unit #{unit_id}: {e}")
 
     t = threading.Thread(target=_complete, daemon=True)
     t.start()
@@ -588,6 +616,70 @@ def _dispatch_pending_by_priority(unit_id: int, push_sse):
 
     # 7. Schedule rescue + admission
     _schedule_rescue_complete(assignment_id, unit_id, iid, eta, resource_id, push_sse)
+
+
+# ── Stranded-unit reaper ──────────────────────────────────────────────────────
+# Safety net: a unit Deployed longer than the deadline (units now return right
+# after pickup, so this only fires on a crashed/stranded thread) is recovered.
+REAPER_INTERVAL_SECONDS = int(os.getenv("REAPER_INTERVAL_SECONDS", "60"))
+REAPER_MAX_DEPLOY_SECONDS = int(os.getenv("REAPER_MAX_DEPLOY_SECONDS", "180"))
+
+
+def recover_stranded_units():
+    """
+    Return units stuck 'Deployed' past REAPER_MAX_DEPLOY_SECONDS back to
+    'Available'. With units now released right after pickup, a long-Deployed
+    unit means its mission thread died (e.g. an unhandled error) and stranded
+    it — recovering it prevents that fleet's queue from freezing forever.
+    Returns the list of recovered unit ids.
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT ru.id
+            FROM rescue_units ru
+            WHERE ru.status='Deployed'
+              AND (
+                SELECT MAX(a.dispatched_at)
+                FROM rescue_unit_assignments a
+                WHERE a.unit_id = ru.id
+              ) < datetime('now', ?)
+            """,
+            (f"-{REAPER_MAX_DEPLOY_SECONDS} seconds",),
+        ).fetchall()
+        freed = [dict(r)["id"] for r in rows]
+        for uid in freed:
+            conn.execute(
+                "UPDATE rescue_units SET status='Available', current_incident_id=NULL WHERE id=?",
+                (uid,),
+            )
+        conn.commit()
+        return freed
+    finally:
+        conn.close()
+
+
+def start_reaper():
+    """Start the background stranded-unit reaper (idempotent per process)."""
+    def _loop():
+        while True:
+            time.sleep(REAPER_INTERVAL_SECONDS)
+            try:
+                freed = recover_stranded_units()
+                if freed:
+                    print(f"[Reaper] Recovered stranded units {freed} → Available.")
+                    # Let each recovered unit immediately pick up pending work.
+                    for uid in freed:
+                        try:
+                            _dispatch_pending_by_priority(uid, lambda msg: None)
+                        except Exception as e:
+                            print(f"[Reaper] dispatch after recovery failed for unit {uid}: {e}")
+            except Exception as e:
+                print(f"[Reaper] cycle error: {e}")
+
+    threading.Thread(target=_loop, daemon=True).start()
+    print(f"[Reaper] started (every {REAPER_INTERVAL_SECONDS}s, deadline {REAPER_MAX_DEPLOY_SECONDS}s).")
 
 
 def _pause_incident_by_override(paused_iid: int, new_iid: int, new_score: float, push_sse):
@@ -729,22 +821,25 @@ def _restart_admission_for_paused(paused_iid: int):
         )
 
     def _do_resume():
-        # noop push_sse: dispatch events + audit logs provide full traceability
-        _complete_admission(paused_iid, resource_id, lambda msg: None)
-        # Guard: only mark Resolved if admission wasn't cancelled by a second override
-        conn2 = get_connection()
-        inc_row = conn2.execute(
-            "SELECT status FROM incidents WHERE id=?", (paused_iid,)
-        ).fetchone()
-        current = dict(inc_row)["status"] if inc_row else None
-        conn2.close()
-        if current == "Rescue_Complete":
-            conn3 = get_connection()
-            conn3.execute(
-                "UPDATE incidents SET status='Resolved' WHERE id=?", (paused_iid,)
-            )
-            conn3.commit()
-            conn3.close()
+        try:
+            # noop push_sse: dispatch events + audit logs provide full traceability
+            _complete_admission(paused_iid, resource_id, lambda msg: None)
+            # Guard: only mark Resolved if admission wasn't cancelled by a second override
+            conn2 = get_connection()
+            inc_row = conn2.execute(
+                "SELECT status FROM incidents WHERE id=?", (paused_iid,)
+            ).fetchone()
+            current = dict(inc_row)["status"] if inc_row else None
+            conn2.close()
+            if current == "Rescue_Complete":
+                conn3 = get_connection()
+                conn3.execute(
+                    "UPDATE incidents SET status='Resolved' WHERE id=?", (paused_iid,)
+                )
+                conn3.commit()
+                conn3.close()
+        except Exception as e:
+            print(f"[LIFECYCLE ERROR] resume admission for Incident #{paused_iid}: {e}")
 
     threading.Thread(target=_do_resume, daemon=True).start()
 
@@ -1399,14 +1494,18 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
 
                 def _humanitarian_complete(h_iid=_humanitarian_iid,
                                            h_resource_id=_humanitarian_resource_id):
-                    _complete_admission(h_iid, h_resource_id, push_sse)
-                    conn_h = get_connection()
-                    conn_h.execute(
-                        "UPDATE incidents SET status='Resolved' WHERE id=?", (h_iid,)
-                    )
-                    conn_h.commit()
-                    conn_h.close()
-                    push_sse(f"[Resolved] Incident #{h_iid} — humanitarian end-state reached.")
+                    try:
+                        _complete_admission(h_iid, h_resource_id, push_sse)
+                        conn_h = get_connection()
+                        conn_h.execute(
+                            "UPDATE incidents SET status='Resolved' WHERE id=?", (h_iid,)
+                        )
+                        conn_h.commit()
+                        conn_h.close()
+                        push_sse(f"[Resolved] Incident #{h_iid} — humanitarian end-state reached.")
+                    except Exception as e:
+                        push_sse(f"[ERROR] Humanitarian admission for Incident #{h_iid} failed: {str(e)[:140]}")
+                        print(f"[LIFECYCLE ERROR] humanitarian Incident #{h_iid}: {e}")
 
                 threading.Thread(target=_humanitarian_complete, daemon=True).start()
             else:

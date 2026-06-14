@@ -18,10 +18,13 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "sentinel.db")
 
 def get_connection():
     """Return a SQLite connection with row_factory for dict-like access."""
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    # Wait up to 15s for a write lock instead of raising "database is locked"
+    # immediately — many short-lived daemon threads contend on the single writer.
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
 
 

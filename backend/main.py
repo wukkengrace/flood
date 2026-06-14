@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_connection, init_db
 from haversine import rank_resources, nearest_agency
-from agents import run_crew_and_dispatch, simulate_vip_bribe
+from agents import run_crew_and_dispatch, simulate_vip_bribe, start_reaper
 from priority_engine import engine as priority_engine
 
 # ── Configuration (env-driven) ────────────────────────────────────────────────
@@ -53,6 +53,7 @@ CORS_ORIGINS = [
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    start_reaper()  # recover units stranded by any crashed mission thread
     print(f"[API] Sentinel-AI v2.0 started. Admission delay: {ADMISSION_DELAY_SECONDS}s")
     yield
 
