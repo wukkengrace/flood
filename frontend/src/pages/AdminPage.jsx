@@ -159,6 +159,7 @@ function ThoughtTrace({ incidentId, events, autoStart }) {
     if(l.startsWith("[Loca") || l.startsWith("[Liaison]")) return "text-[#006241]";
     if(l.startsWith("[Oper")) return "text-[#F57F17]";
     if(l.startsWith("[Priority Engine]")) return "text-[#D32F2F] font-bold";
+    if(l.startsWith("[Min-Cost")) return "text-[#1A237E] bg-[#1A237E]/8 inline p-1 rounded font-bold";
     if(l.startsWith("[Fleet Gate]")) return "text-[#E65100] font-bold";
     if(l.startsWith("[Override]")) return "text-[#E65100] bg-[#E65100]/8 inline p-1 rounded font-bold";
     if(l.includes("[OVERRIDE_PAUSE]"))  return "text-[#E65100] bg-[#E65100]/8 inline p-1 rounded font-bold";

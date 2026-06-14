@@ -8,6 +8,10 @@ uvicorn[standard]>=0.30
 pydantic>=2.7
 python-dotenv>=1.0
 
+# Min-cost (Hungarian) dispatch allocation. Optional: assignment.py falls back to
+# a greedy global-min matching if scipy is unavailable.
+scipy>=1.10
+
 # Multi-agent LLM layer (advisory; talks to a local/remote Ollama host)
 crewai>=0.40
 

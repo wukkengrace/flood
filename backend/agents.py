@@ -46,9 +46,14 @@ from crewai import LLM
 from database import get_connection, claim_beds
 from haversine import nearest_resource, rank_resources, terrain_eta
 from priority_engine import engine as priority_engine, DM_ACT_CITATIONS
+from assignment import assign
 
 # ── Configurable Admission Delay ──────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
+# Rescue pickup simulation: how long a unit is Deployed before it returns to
+# Available after reaching the incident. Configurable (mirrors admission) so the
+# fleet-saturation / override path can be exercised in tests.
+RESCUE_PICKUP_SECONDS = int(os.getenv("RESCUE_PICKUP_SECONDS", "2"))
 
 # ── LLM parliament config (Ollama Cloud by default — no local GPU needed) ──────
 # OpenAI-compatible endpoint + API key. To run a local Ollama instead, set
@@ -448,8 +453,8 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
 
     def _complete():
         try:
-            # Fast simulation wait for rescue pickup
-            time.sleep(2)
+            # Simulate travel-to-incident + pickup; unit is Deployed until this clears.
+            time.sleep(RESCUE_PICKUP_SECONDS)
 
             # ── Step 1: Rescue complete — pick up victims ─────────────────────
             conn = get_connection()
@@ -537,135 +542,133 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
     t.start()
 
 
-def _dispatch_pending_by_priority(unit_id: int, push_sse):
-    """
-    PRIORITY QUEUE: When a fleet unit returns to Available, find the
-    highest-priority PENDING incident that needs this unit's type
-    and auto-dispatch it.
+# ── Min-cost (Hungarian) allocation ───────────────────────────────────────────
+_ULTRA_ASSIGN_BONUS = 200.0   # ensures an ULTRA mass-casualty wins the best unit
 
-    This prevents first-come-first-served ordering — a Critical incident
-    that arrived after a Low incident will still be dispatched first.
+
+def _required_unit_type(inc: dict) -> str:
+    et = inc.get("emergency_type", "Other")
+    if et == "Flood":
+        return FLOOD_UNIT_MAP.get(int(inc.get("flood_level", 0)), "Fire_Rescue")
+    return EMERGENCY_UNIT_MAP.get(et, "Fire_Rescue")
+
+
+def _haversine_km(lat1, lon1, lat2, lon2) -> float:
+    dlat = math.radians(lat2 - lat1); dlon = math.radians(lon2 - lon1)
+    a = (math.sin(dlat/2)**2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon/2)**2)
+    return 6371 * 2 * math.asin(math.sqrt(a))
+
+
+def _assignment_eta(unit: dict, inc: dict) -> float:
+    d = _haversine_km(unit["base_lat"], unit["base_lon"], inc["lat"], inc["lon"])
+    return _compute_eta(d, int(inc.get("flood_level", 0)))
+
+
+def _assignment_priority(inc: dict) -> float:
+    r = priority_engine.result_for_incident(inc)
+    return r.score + (_ULTRA_ASSIGN_BONUS if int(r.tier) == 1 else 0.0)
+
+
+def compute_allocation_plan(unit_type: str = None) -> list:
+    """
+    Solve the global min-cost (Hungarian) assignment of AVAILABLE units to PENDING
+    incidents, per fleet type (a unit only serves incidents needing its type).
+    Returns matched pairs WITHOUT dispatching — used by the queue drain and the
+    /api/allocation-plan endpoint.
     """
     conn = get_connection()
-
-    # 1. Get the unit's type and verify it's actually Available
-    unit_row = conn.execute(
-        "SELECT id, unit_type, name, boat_type, base_lat, base_lon, status "
-        "FROM rescue_units WHERE id=?", (unit_id,)
-    ).fetchone()
-    if not unit_row:
-        conn.close()
-        return
-    unit_info = dict(unit_row)
-    if unit_info["status"] != "Available":
-        conn.close()
-        return
-
-    unit_type = unit_info["unit_type"]
-
-    # 2. Find all pending/triage-complete incidents that need this fleet type
-    pending = conn.execute(
-        "SELECT * FROM incidents WHERE status IN ('Pending', 'Triage_Complete') "
-        "ORDER BY id"
-    ).fetchall()
+    units = [dict(r) for r in conn.execute(
+        "SELECT id, name, unit_type, boat_type, base_lat, base_lon "
+        "FROM rescue_units WHERE status='Available'"
+    ).fetchall()]
+    pend = [dict(r) for r in conn.execute(
+        "SELECT * FROM incidents WHERE status IN ('Pending','Triage_Complete')"
+    ).fetchall()]
     conn.close()
 
-    if not pending:
-        return
+    types = {unit_type} if unit_type else {u["unit_type"] for u in units}
+    plan = []
+    for t in types:
+        u_t = [u for u in units if u["unit_type"] == t]
+        i_t = [i for i in pend if _required_unit_type(i) == t]
+        plan += assign(u_t, i_t, _assignment_eta, _assignment_priority)
+    return plan
 
-    # 3. Score each pending incident and determine which ones need this fleet
-    candidates = []
-    for row in pending:
-        inc = dict(row)
-        flood_level = int(inc.get("flood_level", 0))
-        emergency_type = inc.get("emergency_type", "Other")
 
-        # Determine required unit type for this incident
-        if emergency_type == "Flood":
-            required_type = FLOOD_UNIT_MAP.get(flood_level, "Fire_Rescue")
-        else:
-            required_type = EMERGENCY_UNIT_MAP.get(emergency_type, "Fire_Rescue")
+def _dispatch_unit_to_incident(unit_info: dict, inc: dict, eta: float, push_sse) -> bool:
+    """
+    Dispatch one matched (unit, incident) pair. Atomically claims both first so
+    concurrent queue drains can't double-dispatch. Returns True if dispatched.
+    """
+    iid = inc["id"]; uid = unit_info["id"]
+    conn = get_connection()
+    inc_ok = conn.execute(
+        "UPDATE incidents SET status='Dispatched' WHERE id=? AND status IN ('Pending','Triage_Complete')",
+        (iid,)
+    ).rowcount == 1
+    unit_ok = False
+    if inc_ok:
+        unit_ok = conn.execute(
+            "UPDATE rescue_units SET status='Deployed', current_incident_id=? WHERE id=? AND status='Available'",
+            (iid, uid)
+        ).rowcount == 1
+        if not unit_ok:  # lost the unit to another drain — revert the incident
+            conn.execute("UPDATE incidents SET status='Pending' WHERE id=? AND status='Dispatched'", (iid,))
+    conn.commit(); conn.close()
+    if not (inc_ok and unit_ok):
+        return False
 
-        if required_type != unit_type:
-            continue  # This incident needs a different fleet
-
-        result = priority_engine.result_for_incident(inc)
-        candidates.append({
-            "incident": inc,
-            "score": result.score,
-            "raw_score": result.raw,
-            "tier": int(result.tier),
-        })
-
-    if not candidates:
-        return
-
-    # 4. Tier-aware ordering: ULTRA mass-casualty first, then score, then raw
-    #    tie-break (fix #2 — ULTRA actually jumps the queue, not just decoration).
-    candidates.sort(key=lambda c: (c["tier"], c["score"], c["raw_score"]), reverse=True)
-    best = candidates[0]
-    inc = best["incident"]
-    iid = inc["id"]
-
-    push_sse(
-        f"[Priority Queue] Unit {unit_info['name']} available. "
-        f"Dispatching highest-priority pending: Incident #{iid} "
-        f"(Score={best['score']}, sev={inc['severity']})"
-    )
-
-    # 5. Compute distance and ETA
-    dlat = math.radians(unit_info["base_lat"] - inc["lat"])
-    dlon = math.radians(unit_info["base_lon"] - inc["lon"])
-    a = (math.sin(dlat/2)**2 +
-         math.cos(math.radians(inc["lat"])) *
-         math.cos(math.radians(unit_info["base_lat"])) *
-         math.sin(dlon/2)**2)
-    dist_km = 6371 * 2 * math.asin(math.sqrt(a))
-
-    flood_level = int(inc.get("flood_level", 0))
-    eta = _compute_eta(dist_km, flood_level)
-
-    # Build a unit dict compatible with _assign_rescue_unit
-    dispatch_unit = {
-        "id": unit_info["id"],
-        "name": unit_info["name"],
-        "boat_type": unit_info["boat_type"],
-        "distance_km": dist_km,
-    }
-
+    dist_km = _haversine_km(unit_info["base_lat"], unit_info["base_lon"], inc["lat"], inc["lon"])
+    dispatch_unit = {"id": uid, "name": unit_info["name"],
+                     "boat_type": unit_info["boat_type"], "distance_km": dist_km}
     assignment_id = _assign_rescue_unit(iid, dispatch_unit, eta)
     _log_dispatch_event(iid, "DISPATCHED",
-                        f"{unit_info['name']} dispatched (priority queue) — "
-                        f"ETA {eta:.1f} min ({dist_km:.1f} km).",
-                        unit_id)
-    push_sse(
-        f"[Priority Queue Dispatch] {unit_info['name']} ({unit_info['boat_type']}) "
-        f"dispatched to Incident #{iid} — ETA {eta:.1f} min"
-    )
+                        f"{unit_info['name']} dispatched (min-cost allocator) — "
+                        f"ETA {eta:.1f} min ({dist_km:.1f} km).", uid)
+    push_sse(f"[Min-Cost Dispatch] {unit_info['name']} ({unit_info['boat_type']}) "
+             f"-> Incident #{iid} — ETA {eta:.1f} min ({dist_km:.1f} km)")
 
-    # 6. Find nearest resource for victim placement
     resources = _fetch_resources()
     needs_medical = inc.get("medical_cnt", 0) > 0
     is_inclusive = bool(inc.get("is_lgbtq") or inc.get("is_disability"))
     nearest = nearest_resource(
         inc["lat"], inc["lon"], resources,
         resource_type="Hospital" if needs_medical else "Shelter",
-        require_inclusive=is_inclusive,
+        require_inclusive=is_inclusive, flood_level=int(inc.get("flood_level", 0)),
     )
-
     if not nearest:
         nearest = _find_external_resource(
-            inc["lat"], inc["lon"],
-            "Hospital" if needs_medical else "Shelter",
-            push_sse,
-        )
-
+            inc["lat"], inc["lon"], "Hospital" if needs_medical else "Shelter", push_sse)
     resource_id = nearest["id"] if nearest else None
     if nearest:
-        push_sse(f"[Priority Queue Placement] Victims -> {nearest['name']}")
+        push_sse(f"[Min-Cost Placement] Victims -> {nearest['name']}")
 
-    # 7. Schedule rescue + admission
-    _schedule_rescue_complete(assignment_id, unit_id, iid, eta, resource_id, push_sse)
+    _schedule_rescue_complete(assignment_id, uid, iid, eta, resource_id, push_sse)
+    return True
+
+
+def _dispatch_pending_by_priority(unit_id: int, push_sse):
+    """
+    MIN-COST QUEUE DRAIN: when a unit frees (or the reaper runs), solve the global
+    Hungarian assignment of all AVAILABLE units of that fleet type to all PENDING
+    incidents needing it, and dispatch every matched pair — replacing greedy
+    first-come-nearest with a globally optimal allocation (cost = ETA − priority).
+    """
+    conn = get_connection()
+    row = conn.execute("SELECT unit_type, status FROM rescue_units WHERE id=?", (unit_id,)).fetchone()
+    conn.close()
+    if not row or dict(row)["status"] != "Available":
+        return
+
+    plan = compute_allocation_plan(dict(row)["unit_type"])
+    if not plan:
+        return
+
+    push_sse(f"[Min-Cost Allocator] {dict(row)['unit_type']}: optimally matched "
+             f"{len(plan)} available unit(s) to pending incident(s) (Hungarian).")
+    for p in plan:
+        _dispatch_unit_to_incident(p["unit"], p["incident"], p["eta"], push_sse)
 
 
 # ── Stranded-unit reaper ──────────────────────────────────────────────────────
@@ -837,12 +840,38 @@ def _restart_admission_for_paused(paused_iid: int):
     )
     conn.commit()
 
-    # Get resource_id from victims assigned during original dispatch
-    resource_row = conn.execute(
-        "SELECT assigned_resource_id FROM victims WHERE incident_id=? AND assigned_resource_id IS NOT NULL LIMIT 1",
-        (paused_iid,)
+    # Resolve the destination resource for the resumed admission, most-reliable first:
+    #   1. incidents.assigned_resource_id — the intention persisted at dispatch,
+    #      which survives preemption even when victims were never placed.
+    #   2. any victim's assigned_resource_id (if admission got that far before pausing).
+    #   3. re-run resource selection from scratch (preempted before any resource chosen).
+    inc_row = conn.execute(
+        "SELECT lat, lon, medical_cnt, is_lgbtq, is_disability, flood_level, assigned_resource_id "
+        "FROM incidents WHERE id=?", (paused_iid,)
     ).fetchone()
-    resource_id = dict(resource_row)["assigned_resource_id"] if resource_row else None
+    inc = dict(inc_row) if inc_row else {}
+    resource_id = inc.get("assigned_resource_id")
+    if not resource_id:
+        vr = conn.execute(
+            "SELECT assigned_resource_id FROM victims WHERE incident_id=? AND assigned_resource_id IS NOT NULL LIMIT 1",
+            (paused_iid,)
+        ).fetchone()
+        resource_id = dict(vr)["assigned_resource_id"] if vr else None
+    if not resource_id and inc:
+        needs_medical = (inc.get("medical_cnt") or 0) > 0
+        is_inclusive = bool(inc.get("is_lgbtq") or inc.get("is_disability"))
+        nearest = nearest_resource(
+            inc["lat"], inc["lon"], _fetch_resources(),
+            resource_type="Hospital" if needs_medical else "Shelter",
+            require_inclusive=is_inclusive, flood_level=int(inc.get("flood_level") or 0),
+        )
+        if not nearest:
+            nearest = _find_external_resource(
+                inc["lat"], inc["lon"], "Hospital" if needs_medical else "Shelter", lambda m: None)
+        resource_id = nearest["id"] if nearest else None
+        if resource_id:  # persist so a later preemption/resume keeps the destination
+            conn.execute("UPDATE incidents SET assigned_resource_id=? WHERE id=?", (resource_id, paused_iid))
+            conn.commit()
 
     # Fetch victim aadhar_ids for audit
     victims = conn.execute(

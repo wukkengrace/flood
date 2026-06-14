@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_connection, init_db
 from haversine import rank_resources, nearest_agency
-from agents import run_crew_and_dispatch, simulate_vip_bribe, start_reaper
+from agents import run_crew_and_dispatch, simulate_vip_bribe, start_reaper, compute_allocation_plan
 from priority_engine import engine as priority_engine
 
 # ── Configuration (env-driven) ────────────────────────────────────────────────
@@ -519,6 +519,28 @@ def get_latest_notification():
 def get_flood_labels():
     """Return layman flood level labels for admin display."""
     return FLOOD_LAYMAN_LABELS
+
+
+@app.get("/api/allocation-plan")
+def get_allocation_plan():
+    """
+    Current GLOBAL min-cost (Hungarian) assignment of every available unit to the
+    pending incidents needing its fleet type — the optimal board, not greedy nearest.
+    """
+    plan = compute_allocation_plan()
+    out = []
+    for p in plan:
+        u, inc = p["unit"], p["incident"]
+        out.append({
+            "unit_id": u["id"], "unit_name": u["name"], "unit_type": u["unit_type"],
+            "incident_id": inc["id"], "severity": inc.get("severity"),
+            "emergency_type": inc.get("emergency_type"), "flood_level": inc.get("flood_level"),
+            "total_victims": inc.get("total_victims"),
+            "priority_score": priority_engine.score_incident(inc)[0],
+            "eta_minutes": round(p["eta"], 1), "cost": p["cost"],
+        })
+    out.sort(key=lambda r: r["cost"])
+    return {"count": len(out), "assignments": out}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

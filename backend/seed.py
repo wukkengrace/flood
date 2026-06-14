@@ -209,7 +209,7 @@ def seed():
     print(f"[SEED] {len(HOSPITAL_SEED)} hospitals + {len(SHELTER_SEED)} shelters")
     print(f"[SEED] {len(RESCUE_UNIT_SEED)} rescue units")
     print(f"[SEED] {len(FRAUD_AADHAR_SEED)} fraud Aadhar IDs")
-    print("[SEED] Done ✓")
+    print("[SEED] Done.")
 
 
 if __name__ == "__main__":
