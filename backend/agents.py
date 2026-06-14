@@ -1,11 +1,22 @@
 """
-agents.py — Sentinel-AI v2.0 Multi-Agent Crew (CrewAI + Ollama)
+agents.py — Sentinel-AI Advisory Parliament (CrewAI → Ollama Cloud)
 ────────────────────────────────────────────────────────────────
-4 dedicated models, one per agent role:
-  Comm Director   → Llama-3.2-1B-Instruct-Abliterated (uncensored, ultra-lightweight)
-  Strategy Lead   → deepseek-r1:8b                    (reasoning model, legal audit)
-  Local Liaison   → dolphin3:8b                        (uncensored, JSON/tool-calling)
-  Operations      → Llama-3.2-3B-Instruct-Abliterated (uncensored, ETA math + dispatch)
+A 4-agent advisory "parliament" runs on HOSTED Ollama Cloud models
+(OpenAI-compatible /v1 + API key) — no local GPU required. The crew is
+ADVISORY ONLY: every dispatch/allocation decision is made by the deterministic
+Python engine; the parliament contributes a 20% consensus nudge and a
+legal-audit trail, and is fully optional (dispatch runs even when it is
+disabled, unconfigured, or unreachable).
+
+  Comm Director   → general instruct model (situation report)
+  Strategy Lead   → reasoning model        (DM Act legal audit + consensus score)
+  Local Liaison   → instruct model         (agency-routing JSON)
+  Operations      → general instruct model (ETA / dispatch plan)
+
+Endpoint, API key and per-role models are env-driven (see _make_llm). Defaults
+target Ollama Cloud (ollama.com); set OLLAMA_BASE_URL=http://localhost:11434/v1
+to run fully local instead. Stock instruct models replace the old
+abliterated/uncensored ones (inappropriate for a government safety system).
 
 v2.0 Changes:
   - 10-minute admission simulation (configurable via ADMISSION_DELAY_SECONDS)
@@ -34,15 +45,30 @@ from crewai import LLM
 
 from database import get_connection, claim_beds
 from haversine import nearest_resource, rank_resources, terrain_eta
-from ingest_kb import query_kb
 from priority_engine import engine as priority_engine, DM_ACT_CITATIONS
 
 # ── Configurable Admission Delay ──────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
 
-# Ollama endpoint — env-driven so the backend works both locally and in Docker
-# (point OLLAMA_BASE_URL at the `ollama` service host when containerised).
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+# ── LLM parliament config (Ollama Cloud by default — no local GPU needed) ──────
+# OpenAI-compatible endpoint + API key. To run a local Ollama instead, set
+# OLLAMA_BASE_URL=http://localhost:11434/v1 and leave OLLAMA_API_KEY blank.
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "https://ollama.com/v1")
+OLLAMA_API_KEY  = os.getenv("OLLAMA_API_KEY", "")
+
+# Per-role models — pick any your ollama.com plan exposes. Defaults are stock
+# instruct models verified on the Ollama Cloud FREE tier (the old abliterated
+# locals were inappropriate for a gov system). Note: some models return empty
+# content via the OpenAI-compat endpoint (e.g. gpt-oss:20b) and the largest
+# models (deepseek-v3.1:671b, kimi-k2-thinking) are subscription-only — the
+# defaults below are confirmed to return content on the free tier.
+LLM_COMM_MODEL     = os.getenv("LLM_COMM_MODEL",     "gemma3:12b")
+LLM_STRATEGY_MODEL = os.getenv("LLM_STRATEGY_MODEL", "gpt-oss:120b")
+LLM_LIAISON_MODEL  = os.getenv("LLM_LIAISON_MODEL",  "qwen3-next:80b")
+LLM_OPS_MODEL      = os.getenv("LLM_OPS_MODEL",      "gemma3:12b")
+
+# Master switch for the advisory parliament. Dispatch never depends on it.
+LLM_CREW_ENABLED = os.getenv("LLM_CREW_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # ── Admission Cancellation Registry (for override preemption) ─────────────────
 # incident_id → threading.Event; setting the event cancels that incident's
@@ -51,23 +77,47 @@ _ADMISSION_CANCEL_EVENTS: Dict[int, threading.Event] = {}
 _ADMISSION_LOCK = threading.Lock()  # guards _ADMISSION_CANCEL_EVENTS
 
 
-# ── LLM Factories ─────────────────────────────────────────────────────────────
+# ── LLM Factories (OpenAI-compatible routing → Ollama Cloud or local /v1) ──────
+
+def _make_llm(model: str, temperature: float, timeout: int):
+    """
+    litellm 'openai/<model>' + base_url + api_key routes to any OpenAI-compatible
+    server (Ollama Cloud, a local Ollama /v1, vLLM, …) and sends Bearer auth.
+    """
+    return LLM(
+        model=f"openai/{model}",
+        base_url=OLLAMA_BASE_URL,
+        api_key=OLLAMA_API_KEY or "ollama",  # a local /v1 ignores the key
+        temperature=temperature,
+        timeout=timeout,
+    )
 
 def _llm_comm():
-    """Comm Director — Abliterated Llama 3.2 1B (uncensored, ultra-lightweight)."""
-    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:1b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=300)
+    """Comm Director — situation report."""
+    return _make_llm(LLM_COMM_MODEL, temperature=0.1, timeout=300)
 
 def _llm_strategy():
-    """Strategy Lead — deepseek-r1:8b (reasoning chain)."""
-    return LLM(model="ollama/deepseek-r1:8b", base_url=OLLAMA_BASE_URL, temperature=0.05, timeout=900)
+    """Strategy Lead — reasoning model for DM Act legal audit + consensus score."""
+    return _make_llm(LLM_STRATEGY_MODEL, temperature=0.05, timeout=900)
 
 def _llm_liaison():
-    """Local Liaison — Dolphin 3 8B (uncensored, instruction following, JSON)."""
-    return LLM(model="ollama/dolphin3:8b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=900)
+    """Local Liaison — agency-routing JSON."""
+    return _make_llm(LLM_LIAISON_MODEL, temperature=0.1, timeout=900)
 
 def _llm_ops():
-    """Operations — Abliterated Llama 3.2 3B (uncensored, efficient generalist)."""
-    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:3b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=900)
+    """Operations — ETA / dispatch plan."""
+    return _make_llm(LLM_OPS_MODEL, temperature=0.1, timeout=900)
+
+
+def _crew_enabled() -> bool:
+    """Whether the advisory parliament should run for this dispatch."""
+    if not LLM_CREW_ENABLED:
+        return False
+    # A cloud endpoint needs a key; without one, skip cleanly rather than erroring
+    # on every incident (dispatch already ran on the deterministic engine).
+    if "ollama.com" in OLLAMA_BASE_URL and not OLLAMA_API_KEY:
+        return False
+    return True
 
 
 # ── Python-Side DB Helpers ────────────────────────────────────────────────────
@@ -977,7 +1027,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
         "Produce your analysis based on the operational fields provided."
     )
 
-    # ── Agent 1: Comm Director (llama3.2:1b) ─────────────────────────────
+    # ── Agent 1: Comm Director (LLM_COMM_MODEL) ──────────────────────────
     comm_director = Agent(
         role="Communications Director",
         goal="Summarise the triage data accurately and output a structured situation report.",
@@ -991,7 +1041,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
         tools=[], max_iter=3, step_callback=step_callback, verbose=True,
     )
 
-    # ── Agent 2: Strategy Lead (deepseek-r1:8b) ───────────────────────────
+    # ── Agent 2: Strategy Lead (LLM_STRATEGY_MODEL — reasoning) ───────────
     strategy_lead = Agent(
         role="Strategy Lead & Legal Auditor",
         goal=(
@@ -1037,7 +1087,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
         tools=[], max_iter=3, step_callback=step_callback, verbose=True,
     )
 
-    # ── Agent 3: Local Liaison (llama3.1:8b) ─────────────────────────────
+    # ── Agent 3: Local Liaison (LLM_LIAISON_MODEL) ───────────────────────
     local_liaison = Agent(
         role="Local Liaison Officer",
         goal=(
@@ -1058,7 +1108,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
         tools=[], max_iter=3, step_callback=step_callback, verbose=True,
     )
 
-    # ── Agent 4: Operations Dispatcher (llama3.2:3b) ──────────────────────
+    # ── Agent 4: Operations Dispatcher (LLM_OPS_MODEL) ───────────────────
     operations = Agent(
         role="Operations Dispatcher",
         goal="Use pre-computed nearest resource data to produce the final dispatch plan with ETA.",
@@ -1171,7 +1221,7 @@ INCIDENT: lat={incident.get('lat')}, lon={incident.get('lon')}
 def _extract_consensus_score(text: str, severity: str = "Low") -> float:
     """
     Robust multi-strategy parser for the Strategy Lead's CONSENSUS_SCORE.
-    Handles DeepSeek-R1's varied output formats including:
+    Handles reasoning models' varied output formats including:
       - CONSENSUS_SCORE: 85
       - Consensus Score: 85/150
       - **CONSENSUS_SCORE:** 85
@@ -1209,7 +1259,7 @@ def _extract_consensus_score(text: str, severity: str = "Low") -> float:
         if 0 <= val <= 150:
             return val
 
-    # Strategy 4: Look inside <think>...</think> blocks (DeepSeek-R1 outputs these)
+    # Strategy 4: Look inside <think>...</think> blocks (reasoning models emit these)
     think_blocks = re.findall(r'<think>(.*?)</think>', clean, re.DOTALL | re.IGNORECASE)
     for block in think_blocks:
         m = re.search(r'CONSENSUS[\s_]*SCORE\s*[:=]\s*(\d+(?:\.\d+)?)', block, re.IGNORECASE)
@@ -1525,6 +1575,10 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
     #    The crew runs AFTER dispatch for audit/legal enrichment.
     #    It updates the audit log with the real AI consensus score.
     def _run_crew_background():
+        if not _crew_enabled():
+            push_sse("[Crew] Advisory parliament disabled (no OLLAMA_API_KEY / LLM_CREW_ENABLED=false) — "
+                     "dispatch ran on the deterministic engine only.")
+            return
         try:
             strategy_lead_output = {"text": ""}
 
