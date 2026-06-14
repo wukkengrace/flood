@@ -20,10 +20,10 @@ except Exception as e:
 
 # ── Test 2: Verify globals ──
 print("\n[2] Verify globals...")
-assert hasattr(agents, 'ADMISSION_EVENTS'), "ADMISSION_EVENTS missing"
+assert hasattr(agents, '_ADMISSION_CANCEL_EVENTS'), "_ADMISSION_CANCEL_EVENTS missing"
 assert hasattr(agents, '_ADMISSION_LOCK'), "_ADMISSION_LOCK missing"
-print(f"    ADMISSION_EVENTS = {agents.ADMISSION_EVENTS}")
-print(f"    _ADMISSION_LOCK  = {agents._ADMISSION_LOCK}")
+print(f"    _ADMISSION_CANCEL_EVENTS = {agents._ADMISSION_CANCEL_EVENTS}")
+print(f"    _ADMISSION_LOCK          = {agents._ADMISSION_LOCK}")
 print(f"    ADMISSION_DELAY  = {agents.ADMISSION_DELAY_SECONDS}")
 print("    [OK] All globals present")
 
@@ -55,7 +55,7 @@ for expected in ['admission_time', 'placed_at', 'rescue_unit']:
 
 # Test incidents table columns
 cols = [c[1] for c in conn.execute("PRAGMA table_info(incidents)").fetchall()]
-for expected in ['paused_by_override', 'displaced_by_id']:
+for expected in ['paused_by_incident_id', 'assigned_resource_id']:
     assert expected in cols, f"incidents.{expected} missing!"
     print(f"    incidents.{expected}: [OK]")
 
@@ -77,7 +77,7 @@ except Exception as e:
     print(f"    victims.status='Deferred': [FAIL] {e}")
 
 # Dispatch events
-for evt in ['PAUSED_BY_OVERRIDE', 'RESUMED_FROM_OVERRIDE']:
+for evt in ['OVERRIDE_PAUSE', 'OVERRIDE_RESUME']:
     try:
         conn.execute("SAVEPOINT test5b")
         conn.execute(f"INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, '{evt}', 'test')")
@@ -105,11 +105,11 @@ test_queries = [
     ("Victim Deferred update",
      "UPDATE victims SET status='Deferred' WHERE incident_id=-999 AND status IN ('In_Transit','Reported')"),
     ("Incident pause update",
-     "UPDATE incidents SET status='PAUSED_BY_OVERRIDE', displaced_by_id=-1, paused_by_override=1 WHERE id=-999"),
+     "UPDATE incidents SET status='PAUSED_BY_OVERRIDE', paused_by_incident_id=-1 WHERE id=-999"),
     ("Victim resume update",
      "UPDATE victims SET status='In_Transit' WHERE incident_id=-999 AND status='Deferred'"),
     ("Incident resume update",
-     "UPDATE incidents SET status='In_Transit', displaced_by_id=NULL, paused_by_override=0 WHERE id=-999"),
+     "UPDATE incidents SET status='Rescue_Complete', paused_by_incident_id=NULL WHERE id=-999"),
     ("Admission time update",
      "UPDATE victims SET status='Admitted', assigned_resource_id=1, admission_time=CURRENT_TIMESTAMP, placed_at='Test Hospital' WHERE incident_id=-999 AND needs_medical=1 AND status='In_Transit'"),
     ("Rescue unit name insert",

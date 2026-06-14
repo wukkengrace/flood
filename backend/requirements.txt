@@ -1,0 +1,16 @@
+# Sentinel-AI backend — direct dependencies.
+# Lower bounds are conservative; run `pip freeze > requirements.lock.txt`
+# after install to capture exact transitive pins for reproducible deploys.
+
+# Web tier
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+pydantic>=2.7
+python-dotenv>=1.0
+
+# Multi-agent LLM layer (advisory; talks to a local/remote Ollama host)
+crewai>=0.40
+
+# Knowledge-base ingest / retrieval
+chromadb>=0.5
+PyMuPDF>=1.24

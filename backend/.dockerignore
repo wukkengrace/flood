@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+sentinel.db
+sentinel.db-wal
+sentinel.db-shm
+chroma/
+chroma_db/
+docs/pdf_chunks/
+.env
+.venv/
+venv/

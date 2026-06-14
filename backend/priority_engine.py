@@ -1,24 +1,34 @@
 """
-priority_engine.py — Sentinel Override Engine v2.0
+priority_engine.py — Sentinel Override Engine v3.0
 Multi-dimensional dispatch priority scoring for Sentinel-AI.
 
-v2.0 Changes:
-  - Medical-dominant weights: S = 60·M_agg + 40·H + 30·V + 20·E
-  - Multi-agent consensus: S_final = S_base × 0.80 + S_consensus × 0.20
-  - LGBTQIA+ yields 0 priority points (routing only)
-  - Vulnerability scored only on Disability Access
-  - DM Act 2005 Sections 30 & 34 citations
+v3.0 redesign — fixes seven correctness holes in v2.0:
+  #1 flood_level now DRIVES hazard (probabilistic-OR), not just a camp/home flag
+  #2 ULTRA mass-casualty is a real Tier that always outranks STANDARD in the queue
+  #3 per-victim acuity feeds the density coefficient (no single-severity collapse)
+  #4 every victim (incl. shelter-only) contributes magnitude — head-count matters
+  #5 Environment term dropped (it double-counted flood); weights rebalanced
+  #6 override is PAIRWISE against the single weakest mission, not the SUM of all
+  #7 child/elderly/disability vulnerability bumps; LLM consensus stays advisory-only
 
-Evaluates every new incident through:
-  1. Priority Score (S) — Medical, Hazard, Vulnerability, Environment
-  2. Density Coefficient (alpha=0.25) — prevents mass-stable overriding single-critical
-  3. Residual Cost (Ci) — score-based cost of displacing active missions
-  4. Distance-Based Flexibility (100m–5km) — offset for units near a rescue center
-  5. Multi-Agent Consensus (20%) — blended agent agreement score
-  6. Tie-Breaker — Raw Score resolves equal capped-score conflicts
+Scoring model:
+    a_max     = highest victim acuity
+    magnitude = a_max + alpha * Σ(other acuities)        (density coefficient)
+    H         = probabilistic-OR of emergency + flood + extra hazards (≤ 1.0)
+    raw       = w_acuity*a_max + w_magnitude*magnitude + w_hazard*H
+    score     = min(raw, cap)                            (capped, for ordering/UI)
+
+Queue order is lexicographic: (Tier, score, raw) — ULTRA first, then capped
+score, then uncapped raw as the high-catastrophe tie-breaker.
+
+The class is still named PriorityOverrideSystem and exported as the `engine`
+singleton so existing imports keep working; score_incident / score_with_consensus /
+check_fleet_gate / evaluate_multi_override are thin adapters over the new model.
 """
 
 import math
+from dataclasses import dataclass, field
+from enum import IntEnum
 
 
 # ── DM Act 2005 Legal Citations ──────────────────────────────────────────────
@@ -30,262 +40,313 @@ DM_ACT_CITATIONS = {
 }
 
 
+# ── Tunable model constants ──────────────────────────────────────────────────
+class Tier(IntEnum):
+    STANDARD = 0
+    ULTRA = 1               # mass-casualty class — always sorts above STANDARD
+
+
+# Per-victim medical acuity (needs_medical=True).
+SEVERITY_ACUITY = {"critical": 1.0, "high": 0.6, "serious": 0.6,
+                   "medium": 0.35, "low": 0.15, "stable": 0.15}
+# Baseline acuity for a stranded, non-medical victim (still needs rescue).
+SHELTER_BASELINE = 0.10
+# Vulnerability bumps (additive, capped at acuity 1.0). LGBTQ deliberately absent → 0 points.
+VULN_BUMP = {"disability": 0.20, "child": 0.15, "elderly": 0.15}
+
+# Standalone hazard severities, combined by probabilistic OR.
+EMERGENCY_HAZARD = {"fire": 1.0, "electrical": 0.9, "electricity": 0.9,
+                    "road": 0.6, "flood": 0.5, "sewage": 0.45,
+                    "tree": 0.4, "other": 0.3}
+# Flood LEVEL now enters the arithmetic (the central variable of a flood app).
+FLOOD_HAZARD = {0: 0.0, 1: 0.3, 2: 0.55, 3: 0.75, 4: 0.9, 5: 1.0}
+
+
+@dataclass(frozen=True)
+class Victim:
+    needs_medical: bool
+    severity: str = "low"
+    is_disability: bool = False
+    is_child: bool = False
+    is_elderly: bool = False
+
+    def acuity(self) -> float:
+        base = (SEVERITY_ACUITY.get(self.severity.lower(), 0.15)
+                if self.needs_medical else SHELTER_BASELINE)
+        bump = (VULN_BUMP["disability"] * self.is_disability
+                + VULN_BUMP["child"] * self.is_child
+                + VULN_BUMP["elderly"] * self.is_elderly)
+        return min(1.0, base + bump)
+
+
+@dataclass
+class PriorityConfig:
+    w_acuity: float = 55.0
+    w_magnitude: float = 25.0
+    w_hazard: float = 20.0
+    alpha: float = 0.25               # density coefficient — extra victims count 25%
+    cap: float = 150.0
+    ultra_victim_threshold: int = 20
+    inertia_margin: float = 25.0      # anti-churn guard for pairwise override
+    inertia_delta: float = 40.0       # legacy residual-cost inertia (evaluate_multi_override)
+    max_distance_discount: float = 20.0
+    legacy_max_offset: float = 30.0   # legacy residual-cost distance discount
+    near_m: float = 100.0
+    far_m: float = 5000.0
+    consensus_weight: float = 0.20
+
+
+@dataclass
+class PriorityResult:
+    tier: Tier
+    score: float                      # capped — queue ordering + display
+    raw: float                        # uncapped — high-catastrophe tie-break
+    breakdown: dict = field(default_factory=dict)   # explainability for ledger/UI
+
+
 class PriorityOverrideSystem:
-    """
-    Sentinel Override Engine v2.0: Medical-dominant priority scoring.
+    """Sentinel Override Engine v3.0 — acuity × magnitude × hazard scoring."""
 
-    ── 1. Priority Score (S) ──────────────────────────────────────────────
-    S = (60 × M_agg) + (40 × H) + (30 × V) + (20 × E)
-      - Capped at 150.0 for standard logic.
-      - Raw Score (R) is maintained uncapped for the High-Catastrophe
-        Tie-Breaker (e.g. 4 vs 9 critical patients both cap at 150).
+    def __init__(self, cfg: PriorityConfig = None, **legacy):
+        self.cfg = cfg or PriorityConfig()
+        # Legacy kwargs kept so PriorityOverrideSystem(alpha=…, max_proximity_offset=…) still works.
+        if "alpha" in legacy:
+            self.cfg.alpha = legacy["alpha"]
+        if "max_proximity_offset" in legacy:
+            self.cfg.legacy_max_offset = legacy["max_proximity_offset"]
+        if "consensus_weight" in legacy:
+            self.cfg.consensus_weight = legacy["consensus_weight"]
+        self.max_score_cap = self.cfg.cap
+        self.consensus_weight = self.cfg.consensus_weight
 
-    ── 2. Density Coefficient (α = 0.25) ──────────────────────────────────
-    M_agg = M_highest + Σ(others) × 0.25
-      - The most severe patient counts for 100% of their value.
-      - Every additional patient counts for only 25%.
-      - Ensures 100 stable patients don't drown out 1 critical.
+    # ── Hazard (probabilistic OR) ─────────────────────────────────────────────
+    def hazard(self, emergency_type: str, flood_level: int, extra=()) -> float:
+        """Compounding hazards escalate danger but saturate at 1.0."""
+        present = [EMERGENCY_HAZARD.get(str(emergency_type).lower(), 0.3),
+                   FLOOD_HAZARD.get(int(flood_level or 0), 0.0)]
+        present += [EMERGENCY_HAZARD.get(str(h).lower(), 0.3) for h in extra]
+        prod = math.prod(1.0 - max(0.0, min(1.0, h)) for h in present)
+        return round(1.0 - prod, 4)
 
-    ── 3. Residual Cost (Ci) — Active Mission Protection ──────────────────
-    Ci = S_active + Δ − Distance_Offset
-      - Inertia Delta (Δ = +40): baseline penalty to prevent priority
-        churning (switching back and forth between nearly equal cases).
-      - Override succeeds only when S_new > Σ(Ci).
+    # ── Core scorer ───────────────────────────────────────────────────────────
+    def score_victims(self, victims, emergency_type: str, flood_level: int,
+                      extra=()) -> PriorityResult:
+        acuities = sorted((v.acuity() for v in victims), reverse=True) or [0.0]
+        a_max = acuities[0]
+        magnitude = a_max + self.cfg.alpha * sum(acuities[1:])
+        H = self.hazard(emergency_type, flood_level, extra)
 
-    ── 4. Distance-Based Flexibility (100m – 5km) ────────────────────────
-      - Near  (≤100m):   30-point cost discount (low disruption cost).
-      - Mid   (~2.5km):  ~15-point discount.
-      - Far   (≥5km):    0 discount (full protection).
+        raw = (self.cfg.w_acuity * a_max
+               + self.cfg.w_magnitude * magnitude
+               + self.cfg.w_hazard * H)
+        score = round(min(raw, self.cfg.cap), 2)
+        tier = Tier.ULTRA if len(victims) > self.cfg.ultra_victim_threshold else Tier.STANDARD
+        return PriorityResult(tier, score, round(raw, 2), {
+            "acuity": round(a_max, 3),
+            "magnitude": round(magnitude, 3),
+            "hazard": round(H, 3),
+            "n_victims": len(victims),
+        })
 
-    ── 5. LGBTQIA+ ────────────────────────────────────────────────────────
-    0 priority points.  Used only for shelter routing by Local Liaison.
+    def sort_key(self, r: PriorityResult):
+        """Lexicographic queue order: ULTRA first, then score, then raw."""
+        return (int(r.tier), r.score, r.raw)
 
-    ── 6. Vulnerability ───────────────────────────────────────────────────
-    Only Disability Access / High-Risk groups score (1.0).
-    """
+    # ── Incident-dict adapters (back-compat surface) ──────────────────────────
+    def _victims_from_incident(self, incident: dict):
+        """
+        Build a Victim list from an incident dict.
 
-    def __init__(self, alpha=0.25, max_proximity_offset=30, consensus_weight=0.20):
-        self.weights = {
-            "medical": 60,      # Medical urgency is absolute dominant
-            "hazard": 40,
-            "vulnerability": 30,
-            "environment": 20,
-        }
-        self.alpha = alpha
-        self.delta = 40          # Inertia Delta — anti-churning penalty
-        self.max_score_cap = 150.0
-        self.consensus_weight = consensus_weight
+        Prefers a real per-victim list at incident['victims'] (so the density
+        coefficient operates on genuine mixed severities — fix #3). Falls back to
+        reconstructing representative victims from aggregate counts, which still
+        fixes #4 (every head counts toward magnitude).
+        """
+        raw = incident.get("victims")
+        if raw:
+            out = []
+            for v in raw:
+                gender = str(v.get("gender", v.get("category", ""))).lower()
+                out.append(Victim(
+                    needs_medical=bool(v.get("needs_medical", v.get("medical_need", False))),
+                    severity=str(v.get("severity", "low")),
+                    is_disability=bool(v.get("is_disability", v.get("disability_access", False))),
+                    is_child=(gender == "child"),
+                    is_elderly=bool(v.get("is_elderly", False)),
+                ))
+            return out
 
-        # Distance-Based Flexibility range
-        self.min_dist = 100      # metres — max flexibility threshold
-        self.max_dist = 5000     # metres — zero flexibility threshold
-        self.max_offset = max_proximity_offset  # max discount (30 pts)
+        medical = max(0, int(incident.get("medical_cnt") or 0))
+        total = int(incident.get("total_victims") or 0)
+        if total <= 0:
+            total = max(medical, 1) if (medical or incident.get("severity")) else 0
+        shelter = max(0, total - medical)
+        severity = str(incident.get("severity", "low"))
+        child_cnt = int(incident.get("child_cnt") or 0)
+        is_disability = bool(incident.get("is_disability"))
 
-        # ── Hazard Type (H) ──────────────────────────────────────────────
-        # Fire (1.0), Electricity (0.9), Flood (0.6), Sewage (0.2)
-        self.MAP_H = {
-            "fire": 1.0,
-            "electricity": 0.9, "electrical": 0.9,
-            "flood": 0.6,
-            "sewage": 0.2,
-            "road": 0.5,
-            "tree": 0.3,
-            "other": 0.3,
-        }
+        victims = []
+        for i in range(medical):
+            victims.append(Victim(needs_medical=True, severity=severity,
+                                  is_disability=(is_disability and i == 0)))
+        for i in range(shelter):
+            victims.append(Victim(needs_medical=False,
+                                  is_disability=(is_disability and medical == 0 and i == 0),
+                                  is_child=(i < child_cnt)))
+        if not victims:
+            victims = [Victim(needs_medical=False)]
+        return victims
 
-        # ── Medical Severity (M) ────────────────────────────────────────
-        # Critical (1.0), Serious (0.5), Stable (0.1)
-        self.MAP_M = {
-            "critical": 1.0,
-            "serious": 0.5, "high": 0.5,       # High = Serious
-            "medium": 0.3,                       # Intermediate (system-level)
-            "stable": 0.1, "low": 0.1,           # Low = Stable
-        }
+    def result_for_incident(self, incident: dict) -> PriorityResult:
+        """Full PriorityResult (tier + breakdown) for an incident dict."""
+        victims = self._victims_from_incident(incident)
+        res = self.score_victims(
+            victims,
+            incident.get("emergency_type", "other"),
+            int(incident.get("flood_level") or 0),
+        )
+        # ULTRA can also be asserted by the stored priority flag or victim count,
+        # even when aggregate reconstruction produced < threshold Victim objects.
+        total = int(incident.get("total_victims") or len(victims))
+        is_ultra = (
+            incident.get("priority") == "ULTRA_PRIORITY"
+            or total > self.cfg.ultra_victim_threshold
+            or res.tier == Tier.ULTRA
+        )
+        if is_ultra and res.tier != Tier.ULTRA:
+            res = PriorityResult(Tier.ULTRA, res.score, res.raw, res.breakdown)
+        return res
 
-        # ── Vulnerability (V) ───────────────────────────────────────────
-        # High-Risk (1.0) vs Standard (0.0).  LGBTQIA+ = 0 points.
-        self.MAP_V = {"disability": 1.0, "high_risk": 1.0, "standard": 0.0}
+    def score_incident(self, incident: dict):
+        """Back-compat: returns (capped_score, raw_score)."""
+        r = self.result_for_incident(incident)
+        return r.score, r.raw
 
-        # ── Environment (E) ─────────────────────────────────────────────
-        # Relief Camp (1.0) vs Single Household (0.2)
-        self.MAP_E = {"camp": 1.0, "home": 0.2}
+    def incident_sort_key(self, incident: dict):
+        """Tier-aware sort key for the dispatch priority queue (sort reverse=True)."""
+        return self.sort_key(self.result_for_incident(incident))
 
-    # ── Distance Offset ───────────────────────────────────────────────────────
-    #  Near (100m) → 30-point discount
-    #  Mid  (2.5km) → ~15-point discount
-    #  Far  (5km+) → 0 discount
-
-    def calculate_distance_offset(self, distance_m: float) -> float:
-        if distance_m <= self.min_dist:
-            return self.max_offset
-        if distance_m >= self.max_dist:
-            return 0.0
-        ratio = (distance_m - self.min_dist) / (self.max_dist - self.min_dist)
-        return round(self.max_offset * (1 - ratio), 2)
-
-    # ── Priority Score ────────────────────────────────────────────────────────
-    #  S = (60 × M_agg) + (40 × H) + (30 × V) + (20 × E)
-    #  M_agg = M_highest + Σ(others) × α     (Density Coefficient)
-
-    def calculate_priority_score(
-        self, hazard_type: str, medical_tags: list, is_vulnerable: str, env_type: str
-    ) -> tuple[float, float]:
-        """Returns (capped_score, raw_score)."""
-        h = self.MAP_H.get(hazard_type.lower(), 0.3)
-        v = self.MAP_V.get(is_vulnerable.lower(), 0.0)
-        e = self.MAP_E.get(env_type.lower(), 0.2)
-
+    # ── Legacy scorer (kept for the __main__ demo + any external callers) ─────
+    def calculate_priority_score(self, hazard_type, medical_tags, is_vulnerable, env_type):
+        """Legacy signature, re-expressed on the v3 model. Returns (capped, raw)."""
         if isinstance(medical_tags, str):
             medical_tags = [medical_tags]
+        vuln = str(is_vulnerable).lower()
+        victims = [
+            Victim(needs_medical=True, severity=str(t),
+                   is_disability=(vuln in ("disability", "high_risk") and i == 0))
+            for i, t in enumerate(medical_tags)
+        ]
+        if not victims:
+            victims = [Victim(needs_medical=False)]
+        r = self.score_victims(victims, hazard_type, 0)
+        return r.score, r.raw
 
-        m_values = sorted(
-            [self.MAP_M.get(t.lower(), 0.1) for t in medical_tags], reverse=True
-        )
-        if not m_values:
-            m_agg = 0.0
-        else:
-            m_agg = m_values[0] + sum(m_values[1:]) * self.alpha
+    # ── Multi-Agent Consensus Blending (unchanged contract) ───────────────────
+    def score_with_consensus(self, base_score: float, consensus_score: float) -> float:
+        """S_final = S_base × 0.80 + S_consensus × 0.20 (advisory only)."""
+        w = self.consensus_weight
+        s_final = base_score * (1 - w) + consensus_score * w
+        return round(min(s_final, self.cfg.cap), 2)
 
-        raw_score = (
-            self.weights["medical"] * m_agg
-            + self.weights["hazard"] * h
-            + self.weights["vulnerability"] * v
-            + self.weights["environment"] * e
-        )
-        capped_score = round(min(raw_score, self.max_score_cap), 2)
-        return capped_score, round(raw_score, 2)
+    # ── Distance flexibility ──────────────────────────────────────────────────
+    def calculate_distance_offset(self, distance_m: float) -> float:
+        """Legacy residual-cost discount: Near≤100m→30, Far≥5km→0."""
+        if distance_m <= self.cfg.near_m:
+            return self.cfg.legacy_max_offset
+        if distance_m >= self.cfg.far_m:
+            return 0.0
+        ratio = (distance_m - self.cfg.near_m) / (self.cfg.far_m - self.cfg.near_m)
+        return round(self.cfg.legacy_max_offset * (1 - ratio), 2)
 
-    # ── Multi-Agent Consensus Blending ────────────────────────────────────────
+    def _distance_discount(self, distance_m: float) -> float:
+        """v3 pairwise-override discount (max 20)."""
+        if distance_m <= self.cfg.near_m:
+            return self.cfg.max_distance_discount
+        if distance_m >= self.cfg.far_m:
+            return 0.0
+        ratio = (distance_m - self.cfg.near_m) / (self.cfg.far_m - self.cfg.near_m)
+        return round(self.cfg.max_distance_discount * (1 - ratio), 2)
 
-    def score_with_consensus(
-        self, base_score: float, consensus_score: float
-    ) -> float:
-        """
-        Blend base priority score with multi-agent consensus.
-        S_final = S_base × 0.80 + S_consensus × 0.20
-        """
-        s_final = (base_score * (1 - self.consensus_weight)) + (consensus_score * self.consensus_weight)
-        return round(min(s_final, self.max_score_cap), 2)
-
-    # ── Residual Cost ─────────────────────────────────────────────────────────
-    #  Ci = S_active + Δ − Distance_Offset
-    #  No progress factor — a mission's value does not decay over time.
-
-    def calculate_residual_cost(
-        self,
-        score: float,
-        raw_score: float = None,
-        distance_m: float = 5000,
-    ) -> tuple[float, float, float]:
-        """
-        Returns (cost, raw_cost, offset).
-        Ci = S_active + delta − distance_offset.
-        The Inertia Delta (+40) prevents priority churning between
-        nearly equal incidents.
-        """
+    def calculate_residual_cost(self, score, raw_score=None, distance_m=5000):
+        """Ci = S_active + Δ − distance_offset. Returns (cost, raw_cost, offset)."""
         offset = self.calculate_distance_offset(distance_m)
-        effective_delta = self.delta - offset
-
+        effective_delta = self.cfg.inertia_delta - offset
         cost = round(score + effective_delta, 2)
         base_raw = raw_score if raw_score is not None else score
         raw_cost = round(base_raw + effective_delta, 2)
         return cost, raw_cost, offset
 
-    # ── Fleet-Specific Override Gate ──────────────────────────────────────────
-
+    # ── Fleet-Specific Override Gate (unchanged) ──────────────────────────────
     def check_fleet_gate(self, required_fleet: str, fleet_status: dict) -> dict:
-        """
-        Only activate override logic if the SPECIFIC required fleet is 100% occupied.
-        fleet_status: {fleet_type: {"total": N, "available": M}}
-        Returns: {"gate_open": bool, "reason": str}
-        """
         fleet = fleet_status.get(required_fleet, {"total": 0, "available": 0})
         if fleet["available"] > 0:
-            return {
-                "gate_open": False,
-                "reason": f"{required_fleet} has {fleet['available']} unit(s) available — direct dispatch, no override needed.",
-            }
-        return {
-            "gate_open": True,
-            "reason": f"{required_fleet} fleet exhausted (0/{fleet['total']} available) — initiating preemption check.",
-        }
+            return {"gate_open": False,
+                    "reason": f"{required_fleet} has {fleet['available']} unit(s) available — direct dispatch, no override needed."}
+        return {"gate_open": True,
+                "reason": f"{required_fleet} fleet exhausted (0/{fleet['total']} available) — initiating preemption check."}
 
-    # ── Multi-Override Evaluator ──────────────────────────────────────────────
+    # ── Override decisions ────────────────────────────────────────────────────
+    def should_override(self, new: PriorityResult, weakest_active: PriorityResult,
+                        distance_m: float = 5000) -> bool:
+        """
+        PAIRWISE: preempt the single least-urgent active mission, never the sum.
+        ULTRA always preempts STANDARD; otherwise the new incident must beat the
+        weakest mission's score plus an inertia margin (minus a distance discount).
+        """
+        if new.tier != weakest_active.tier:
+            return new.tier > weakest_active.tier
+        threshold = (weakest_active.score + self.cfg.inertia_margin
+                     - self._distance_discount(distance_m))
+        return new.score > threshold
 
     def evaluate_multi_override(self, new_incident: dict, active_missions: list) -> dict:
         """
-        Determines if new_incident should override active missions
-        for the same fleet type.
+        Back-compat override evaluator, now PAIRWISE (fix #6).
 
-        Override Rule:  S_new > Σ(Ci)
-          where Ci = S_active + Δ − Distance_Offset for each active mission.
+        new_incident: full incident dict (scored via the v3 model).
+        active_missions: [{"score","raw_score","distance_m"}] for the same fleet.
 
-        High-Catastrophe Tie-Breaker:
-          If capped scores are equal, raw scores are compared.
+        The new incident only needs to out-rank the WEAKEST (cheapest to displace)
+        active mission — not the sum of all of them — so a legitimate override
+        does not become arithmetically impossible the moment 2+ rescues are running.
         """
-        s_new, raw_new = self.calculate_priority_score(
-            new_incident.get("hazard", "other"),
-            new_incident.get("medical", []),
-            new_incident.get("vulnerable", "standard"),
-            new_incident.get("env", "home"),
-        )
+        res = self.result_for_incident(new_incident)
+        s_new, raw_new = res.score, res.raw
 
-        total_cost = 0.0
-        total_raw_cost = 0.0
-        mission_details = []
+        if not active_missions:
+            return {
+                "s_new": s_new, "raw_new": raw_new,
+                "total_residual_cost": 0.0, "weakest_residual_cost": 0.0,
+                "total_raw_residual_cost": 0.0,
+                "override_approved": True, "tier": int(res.tier),
+                "legal_basis": DM_ACT_CITATIONS["override"],
+            }
 
+        costs = []
         for m in active_missions:
             cost, raw_cost, offset = self.calculate_residual_cost(
-                m["score"],
-                m.get("raw_score"),
-                m.get("distance_m", 5000),
-            )
-            total_cost += cost
-            total_raw_cost += raw_cost
-            mission_details.append({
-                "score": m["score"],
-                "cost": cost,
-                "offset": offset,
-            })
+                m["score"], m.get("raw_score"), m.get("distance_m", 5000))
+            costs.append((cost, raw_cost, offset))
 
-        # Standard comparison + raw-score tie-breaker
-        override_approved = s_new > total_cost or raw_new > total_raw_cost
-
+        weakest_cost, weakest_raw, _ = min(costs, key=lambda c: c[0])
+        override_approved = (
+            res.tier == Tier.ULTRA
+            or s_new > weakest_cost
+            or (math.isclose(s_new, weakest_cost) and raw_new > weakest_raw)
+        )
         return {
-            "s_new": s_new,
-            "raw_new": raw_new,
-            "total_residual_cost": round(total_cost, 2),
-            "total_raw_residual_cost": round(total_raw_cost, 2),
+            "s_new": s_new, "raw_new": raw_new,
+            "total_residual_cost": round(weakest_cost, 2),     # now = weakest mission's cost
+            "weakest_residual_cost": round(weakest_cost, 2),
+            "total_raw_residual_cost": round(weakest_raw, 2),
             "override_approved": override_approved,
-            "mission_details": mission_details,
+            "tier": int(res.tier),
+            "mission_details": [{"cost": c, "offset": o} for c, _, o in costs],
             "legal_basis": DM_ACT_CITATIONS["override"] if override_approved else DM_ACT_CITATIONS["priority_dispatch"],
         }
 
-    # ── Convenience: score from incident dict ────────────────────────────────
-
-    def score_incident(self, incident: dict) -> tuple[float, float]:
-        """
-        Score an incident dict as stored in the DB / API.
-        v2.0: LGBTQIA+ = 0 points, only Disability Access scores vulnerability.
-        """
-        hazard = incident.get("emergency_type", "other").lower()
-        severity = incident.get("severity", "low").lower()
-
-        # Only Disability Access scores vulnerability — LGBTQ is routing-only
-        is_vulnerable = (
-            "disability"
-            if incident.get("is_disability")
-            else "standard"
-        )
-
-        env = "camp" if incident.get("flood_level", 0) > 0 else "home"
-
-        medical_cnt = max(0, incident.get("medical_cnt", 0))
-        medical_tags = [severity] * medical_cnt if medical_cnt > 0 else []
-        return self.calculate_priority_score(hazard, medical_tags, is_vulnerable, env)
-
     def get_citation(self, context: str = "triage_approval") -> str:
-        """Return the appropriate DM Act 2005 citation for audit logging."""
         return DM_ACT_CITATIONS.get(context, DM_ACT_CITATIONS["triage_approval"])
 
 
@@ -294,31 +355,27 @@ engine = PriorityOverrideSystem()
 
 
 if __name__ == "__main__":
-    print("=== Sentinel Override Engine v2.0: Medical-Dominant Scoring ===")
-    sys = PriorityOverrideSystem(alpha=0.25, max_proximity_offset=30)
+    print("=== Sentinel Override Engine v3.0: acuity × magnitude × hazard ===")
+    e = engine
 
-    # Test medical-dominant scoring
-    print("\n--- Score Tests ---")
-    tests = [
-        ("Critical flood",  "flood",  ["critical"], "disability", "camp"),
-        ("Serious fire",    "fire",   ["serious"],  "standard",   "home"),
-        ("Medium sewage",   "sewage", ["medium"],   "standard",   "camp"),
-        ("Stable other",    "other",  ["stable"],   "standard",   "home"),
-    ]
-    for label, h, m, v, e in tests:
-        score, raw = sys.calculate_priority_score(h, m, v, e)
-        print(f"  {label}: Score={score}, Raw={raw}")
+    print("\n--- #1 flood level now matters ---")
+    for lvl in (1, 3, 5):
+        inc = {"emergency_type": "Flood", "flood_level": lvl, "medical_cnt": 1,
+               "severity": "High", "total_victims": 1}
+        s, r = e.score_incident(inc)
+        print(f"  Flood L{lvl}: score={s} raw={r}")
 
-    # Test consensus blending
-    print("\n--- Consensus Blending ---")
-    base = 100.0
-    consensus = 120.0
-    final = sys.score_with_consensus(base, consensus)
-    print(f"  Base={base}, Consensus={consensus}, Final={final} (expected: {base*0.8 + consensus*0.2})")
+    print("\n--- #4 head-count visible for shelter-only groups ---")
+    for n in (1, 8):
+        inc = {"emergency_type": "Flood", "flood_level": 2, "medical_cnt": 0,
+               "total_victims": n}
+        s, r = e.score_incident(inc)
+        print(f"  {n} stranded (no medical): score={s} raw={r}")
 
-    # Test residual cost
-    print("\n--- Residual Cost (no progress) ---")
-    cost, raw_cost, offset = sys.calculate_residual_cost(score=100.0, distance_m=2500)
-    print(f"  Score=100, Dist=2.5km: Cost={cost}, Offset={offset}")
-    cost2, _, offset2 = sys.calculate_residual_cost(score=100.0, distance_m=100)
-    print(f"  Score=100, Dist=100m:  Cost={cost2}, Offset={offset2}")
+    print("\n--- #2 ULTRA outranks a single critical in the queue ---")
+    ultra = {"emergency_type": "Flood", "flood_level": 3, "medical_cnt": 5,
+             "severity": "High", "total_victims": 50, "priority": "ULTRA_PRIORITY"}
+    crit = {"emergency_type": "Flood", "flood_level": 3, "medical_cnt": 1,
+            "severity": "Critical", "total_victims": 2}
+    print(f"  ULTRA sort_key={e.incident_sort_key(ultra)}")
+    print(f"  CRIT  sort_key={e.incident_sort_key(crit)}")

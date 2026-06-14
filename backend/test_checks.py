@@ -14,7 +14,7 @@ except Exception as e:
     print(f"Deferred status: FAIL - {e}")
 
 # Test 2: New dispatch event types
-for evt in ['PAUSED_BY_OVERRIDE', 'RESUMED_FROM_OVERRIDE']:
+for evt in ['OVERRIDE_PAUSE', 'OVERRIDE_RESUME']:
     try:
         conn.execute("SAVEPOINT t2")
         conn.execute(f"INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, '{evt}', 'test')")

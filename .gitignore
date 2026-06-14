@@ -36,7 +36,16 @@ build/
 
 # DB
 sentinel.db
+sentinel.db-wal
+sentinel.db-shm
 chroma_db/
+chroma/
+
+# Generated KB chunks
+backend/docs/pdf_chunks/
+
+# Tooling output
+graphify-out/
 
 # IDEs
 .vscode/

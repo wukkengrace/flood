@@ -29,12 +29,37 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def calc_eta(distance_km: float, speed_kmh: float = 30.0, buffer_min: float = 5.0) -> float:
     """
-    ETA in minutes.
+    Simple ETA in minutes (no terrain context).
     Default speed = 30 km/h (urban TVM roads during disaster).
     Buffer = 5 min preparation / gear-up time.
     """
     travel_min = (distance_km / speed_kmh) * 60
     return round(travel_min + buffer_min, 1)
+
+
+def terrain_eta(distance_km: float, flood_level: int) -> float:
+    """
+    Terrain-aware ETA: T_est = (d / v) * 60 + B + T_f  (minutes).
+
+    Single source of truth for dispatch ETA — both the citizen-facing per-victim
+    estimate and the dispatcher's fleet ETA call this, so they never diverge.
+    """
+    B = 10  # gear-up / prep buffer
+    fl = int(flood_level or 0)
+    if fl <= 1:
+        v, T_f = 30, 0
+    elif fl == 2:
+        v, T_f = 15, 5
+    elif fl == 3:
+        v, T_f = 10, 15
+    else:  # 4–5: helicopter / army aerial
+        v, T_f = 120, 20
+    return round((distance_km / v) * 60 + B + T_f, 1)
+
+
+def eta_for(distance_km: float, flood_level=None) -> float:
+    """Terrain-aware when a flood level is known, simple estimate otherwise."""
+    return terrain_eta(distance_km, flood_level) if flood_level is not None else calc_eta(distance_km)
 
 
 # ── Nearest Resource Finder ────────────────────────────────────────────────────
@@ -45,7 +70,8 @@ def nearest_resource(
     resources: List[Dict[str, Any]],
     resource_type: str = None,
     require_inclusive: bool = False,
-    require_available: bool = True
+    require_available: bool = True,
+    flood_level=None,
 ) -> Dict[str, Any] | None:
     """
     Return the nearest resource (Hospital/Shelter/Fire) with available capacity.
@@ -56,6 +82,7 @@ def nearest_resource(
         resource_type:     Filter by 'Hospital', 'Shelter', or 'Fire'.
         require_inclusive: If True, only return inclusive=1 resources.
         require_available: If True, skip resources with cap_avail == 0.
+        flood_level:       If given, ETA uses the terrain-aware formula (matches dispatch).
 
     Returns:
         Resource dict enriched with 'distance_km' and 'eta_min', or None.
@@ -74,7 +101,7 @@ def nearest_resource(
             continue
 
         dist = haversine(incident_lat, incident_lon, r["lat"], r["lon"])
-        eta  = calc_eta(dist)
+        eta  = eta_for(dist, flood_level)
 
         candidates.append({
             **r,

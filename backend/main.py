@@ -25,7 +25,8 @@ load_dotenv()
 import json
 import asyncio
 import threading
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Optional, AsyncGenerator, List
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -38,21 +39,36 @@ from haversine import rank_resources, nearest_agency
 from agents import run_crew_and_dispatch, simulate_vip_bribe
 from priority_engine import engine as priority_engine
 
-# ── Configurable Admission Delay ──────────────────────────────────────────────
+# ── Configuration (env-driven) ────────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
+# CORS: lock to explicit origins (comma-separated env), not the wildcard "*".
+CORS_ORIGINS = [
+    o.strip() for o in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://localhost:3000"
+    ).split(",") if o.strip()
+]
+
 
 # ── App Setup ─────────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    print(f"[API] Sentinel-AI v2.0 started. Admission delay: {ADMISSION_DELAY_SECONDS}s")
+    yield
+
+
 app = FastAPI(
     title="Sentinel-AI",
     version="2.0",
     description="Incorruptible TVM Disaster Response Dispatcher",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Admin-Key"],
 )
 
 # In-memory SSE event queue: incident_id → list of messages
@@ -60,12 +76,6 @@ sse_queues: dict[int, list[str]] = {}
 
 VIP_KEYWORDS = {"vip", "minister", "celebrity", "mla", "mp", "ias", "ips", "collector",
                 "politician", "officer", "influential", "important person"}
-
-
-@app.on_event("startup")
-def on_startup():
-    init_db()
-    print(f"[API] Sentinel-AI v2.0 started. Admission delay: {ADMISSION_DELAY_SECONDS}s")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -665,6 +675,17 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
         "extra_comments": data.extra_comments,
         "lat": data.lat, "lon": data.lon,
     }
+    # Pass real per-victim acuity so the density coefficient operates on genuine
+    # mixed severities (fix #3) instead of a single collapsed incident-level max.
+    incident_dict["victims"] = [
+        {
+            "needs_medical": v.medical_need,
+            "severity": v.severity,
+            "gender": v.category,
+            "is_disability": getattr(v, "disability_access", False),
+        }
+        for v in all_victims
+    ]
     score, raw_score = priority_engine.score_incident(incident_dict)
 
     # ── Insert Incident ───────────────────────────────────────────────────
@@ -702,9 +723,11 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
                                 f"ULTRA_PRIORITY: {total_victims} victims detected.")
 
     # ── Compute per-victim destination for SOS response ───────────────────
+    _conn = get_connection()
     resources = _rows_to_list(
-        get_connection().execute("SELECT * FROM resources WHERE status='Active'").fetchall()
+        _conn.execute("SELECT * FROM resources WHERE status='Active'").fetchall()
     )
+    _conn.close()
 
     victim_allotments = []
     for v in data.victims:
@@ -714,10 +737,12 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
             data.lat, data.lon, resources,
             resource_type="Hospital" if needs_med else "Shelter",
             require_inclusive=is_incl,
+            flood_level=db_flood_level,
         )
         # External shelter fallback: if no local resource found, search without type filter
         if not dest:
-            dest = nearest_resource(data.lat, data.lon, resources, require_available=True)
+            dest = nearest_resource(data.lat, data.lon, resources,
+                                    require_available=True, flood_level=db_flood_level)
 
         victim_allotments.append({
             "name": v.name,
@@ -770,7 +795,7 @@ async def stream_thought_trace(incident_id: int):
             msgs = sse_queues.get(incident_id, [])
             while sent < len(msgs):
                 msg = msgs[sent]
-                yield f"data: {json.dumps({'message': msg, 'ts': datetime.utcnow().isoformat()})}\n\n"
+                yield f"data: {json.dumps({'message': msg, 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
                 sent += 1
 
             if sent > 0 and msgs and msgs[-1].startswith("[DONE]"):
@@ -779,7 +804,7 @@ async def stream_thought_trace(incident_id: int):
             await asyncio.sleep(0.5)
             elapsed += 0.5
 
-        yield f"data: {json.dumps({'message': '[STREAM_END]', 'ts': datetime.utcnow().isoformat()})}\n\n"
+        yield f"data: {json.dumps({'message': '[STREAM_END]', 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
 
     return StreamingResponse(
         event_generator(),

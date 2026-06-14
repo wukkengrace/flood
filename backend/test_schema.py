@@ -40,7 +40,7 @@ for c in cols:
     incident_cols.append(c[1])
     print(f"  {c[1]:25s} {c[2]:15s} default={c[4]}")
 
-expected_inc_cols = ["paused_by_override", "displaced_by_id", "assigned_resource_id"]
+expected_inc_cols = ["paused_by_incident_id", "assigned_resource_id"]
 for ec in expected_inc_cols:
     status = "[OK] PRESENT" if ec in incident_cols else "[X] MISSING"
     print(f"  > {ec}: {status}")
@@ -58,7 +58,7 @@ print(f"  > rescue_unit_name: {status}")
 
 # ── 4. Dispatch Events CHECK ─────────────────────────────────
 print("\n=== DISPATCH_EVENTS CHECK CONSTRAINT ===")
-for evt in ["PAUSED_BY_OVERRIDE", "RESUMED_FROM_OVERRIDE"]:
+for evt in ["OVERRIDE_PAUSE", "OVERRIDE_RESUME"]:
     try:
         conn.execute(f"INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, '{evt}', 'test')")
         conn.execute("DELETE FROM dispatch_events WHERE incident_id = -999")

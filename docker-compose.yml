@@ -1,0 +1,56 @@
+# Sentinel-AI — local/staging stack.
+#
+# Reflects the CURRENT architecture: a FastAPI backend (SQLite + in-process
+# admission timers) and an nginx-served SPA. The production migration target —
+# Postgres for concurrent bed claims, Redis-backed SSE fan-out, and a separate
+# durable-timer worker — is intentionally NOT faked here; add those services
+# when the code moves off SQLite/threads.
+#
+# Usage:
+#   docker compose up --build                 # backend + frontend
+#   docker compose --profile gpu up --build   # also start a local Ollama (GPU)
+
+services:
+  backend:
+    build: ./backend
+    environment:
+      ADMISSION_DELAY_SECONDS: "${ADMISSION_DELAY_SECONDS:-300}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:8080}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://ollama:11434}"
+    volumes:
+      - sentinel-db:/app          # persist sentinel.db across restarts
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE: /api       # nginx proxies /api → backend
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+  # Optional local LLM host for the advisory crew. Dispatch works without it.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["gpu"]
+    volumes:
+      - ollama-models:/root/.ollama
+    ports:
+      - "11434:11434"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    restart: unless-stopped
+
+volumes:
+  sentinel-db:
+  ollama-models:

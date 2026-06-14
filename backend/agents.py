@@ -32,38 +32,42 @@ from typing import Any, Dict, List
 from crewai import Agent, Task, Crew, Process
 from crewai import LLM
 
-from database import get_connection
-from haversine import nearest_resource, rank_resources
+from database import get_connection, claim_beds
+from haversine import nearest_resource, rank_resources, terrain_eta
 from ingest_kb import query_kb
 from priority_engine import engine as priority_engine, DM_ACT_CITATIONS
 
 # ── Configurable Admission Delay ──────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
-ADMISSION_EVENTS = {}  # Dict[int, threading.Event]
-_ADMISSION_LOCK = threading.Lock()  # Thread-safe access to ADMISSION_EVENTS
+
+# Ollama endpoint — env-driven so the backend works both locally and in Docker
+# (point OLLAMA_BASE_URL at the `ollama` service host when containerised).
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 # ── Admission Cancellation Registry (for override preemption) ─────────────────
+# incident_id → threading.Event; setting the event cancels that incident's
+# admission timer so a higher-priority override can preempt it.
 _ADMISSION_CANCEL_EVENTS: Dict[int, threading.Event] = {}
-_ADMISSION_LOCK = threading.Lock()
+_ADMISSION_LOCK = threading.Lock()  # guards _ADMISSION_CANCEL_EVENTS
 
 
 # ── LLM Factories ─────────────────────────────────────────────────────────────
 
 def _llm_comm():
     """Comm Director — Abliterated Llama 3.2 1B (uncensored, ultra-lightweight)."""
-    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:1b",  base_url="http://localhost:11434", temperature=0.1, timeout=300)
+    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:1b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=300)
 
 def _llm_strategy():
     """Strategy Lead — deepseek-r1:8b (reasoning chain)."""
-    return LLM(model="ollama/deepseek-r1:8b", base_url="http://localhost:11434", temperature=0.05, timeout=900)
+    return LLM(model="ollama/deepseek-r1:8b", base_url=OLLAMA_BASE_URL, temperature=0.05, timeout=900)
 
 def _llm_liaison():
     """Local Liaison — Dolphin 3 8B (uncensored, instruction following, JSON)."""
-    return LLM(model="ollama/dolphin3:8b",  base_url="http://localhost:11434", temperature=0.1, timeout=900)
+    return LLM(model="ollama/dolphin3:8b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=900)
 
 def _llm_ops():
     """Operations — Abliterated Llama 3.2 3B (uncensored, efficient generalist)."""
-    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:3b",  base_url="http://localhost:11434", temperature=0.1, timeout=900)
+    return LLM(model="ollama/huihui_ai/llama3.2-abliterate:3b",  base_url=OLLAMA_BASE_URL, temperature=0.1, timeout=900)
 
 
 # ── Python-Side DB Helpers ────────────────────────────────────────────────────
@@ -280,25 +284,7 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
                         f"Admission simulation started ({ADMISSION_DELAY_SECONDS}s delay). Victims In-Transit.")
     push_sse(f"[Admission] 🏥 Check-in simulation started — {ADMISSION_DELAY_SECONDS}s delay...")
 
-<<<<<<< HEAD
-    # The 10-minute mock sleep (configurable) — now interruptible
-    with _ADMISSION_LOCK:
-        if incident_id not in ADMISSION_EVENTS:
-            ADMISSION_EVENTS[incident_id] = threading.Event()
-        event = ADMISSION_EVENTS[incident_id]
-
-    interrupted = event.wait(timeout=ADMISSION_DELAY_SECONDS)
-
-    with _ADMISSION_LOCK:
-        ADMISSION_EVENTS.pop(incident_id, None)
-
-    if interrupted:
-        _log_dispatch_event(incident_id, "PAUSED_BY_OVERRIDE",
-                            "Admission simulation interrupted by higher-priority override.")
-        push_sse(f"[OVERRIDE_PAUSE] 🛑 Incident #{incident_id} admission interrupted. Awaiting fleet availability.")
-        return False
-=======
-    # Cancellable sleep: threading.Event.wait returns True if cancelled, False if timed out normally
+    # Cancellable sleep: threading.Event.wait returns True if cancelled, False if it timed out normally.
     cancel_event = threading.Event()
     with _ADMISSION_LOCK:
         _ADMISSION_CANCEL_EVENTS[incident_id] = cancel_event
@@ -313,7 +299,6 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
         _log_dispatch_event(incident_id, "OVERRIDE_PAUSE",
                             f"Admission timer cancelled for incident #{incident_id} — preempted by higher-priority override. Will reset to {ADMISSION_DELAY_SECONDS}s on resume.")
         return  # early exit — do NOT commit victims or decrement capacity
->>>>>>> origin/main
 
     conn = get_connection()
     if resource_id:
@@ -335,20 +320,25 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
                WHERE incident_id=? AND needs_medical=0 AND status='In_Transit'""",
             (resource_id, resource_name, incident_id)
         )
-        # NOW decrement resource capacity (only after admission complete)
+        # NOW claim resource capacity (only after admission completes).
+        # claim_beds runs the decrement + capacity guard in a single atomic
+        # UPDATE on its own transaction, so concurrent admissions can't
+        # over-allocate. We commit/close this conn first to avoid a write lock.
         victim_count = conn.execute(
             "SELECT COUNT(*) FROM victims WHERE incident_id=? AND assigned_resource_id=?",
             (incident_id, resource_id)
         ).fetchone()[0]
-        conn.execute(
-            "UPDATE resources SET cap_avail = MAX(0, cap_avail - ?) WHERE id=?",
-            (victim_count, resource_id)
-        )
-        # Check if resource is now full
-        resource = conn.execute("SELECT cap_avail FROM resources WHERE id=?", (resource_id,)).fetchone()
-        if resource and dict(resource)["cap_avail"] <= 0:
-            conn.execute("UPDATE resources SET status='Full' WHERE id=?", (resource_id,))
+        conn.commit()
+        conn.close()
 
+        claimed = claim_beds(resource_id, victim_count)
+        if claimed < victim_count:
+            push_sse(f"[Capacity] ⚠️ Resource #{resource_id} short {victim_count - claimed} bed(s) "
+                     f"for Incident #{incident_id} — admitted at remaining capacity, resource now Full.")
+            _log_dispatch_event(incident_id, "SHELTER_FALLBACK",
+                                f"Resource #{resource_id} capacity shortfall: claimed {claimed}/{victim_count}.")
+
+        conn = get_connection()
         # Fix: Update victims_rescued counter in rescue_unit_assignments
         total_rescued = conn.execute(
             "SELECT COUNT(*) FROM victims WHERE incident_id=?", (incident_id,)
@@ -440,120 +430,33 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
                sorties_completed=sorties_completed+1 WHERE id=?""",
             (unit_id,)
         )
-<<<<<<< HEAD
-        
-        # Mark incident as resolved after admission
+        conn.commit()
+        conn.close()
+
+        _log_dispatch_event(incident_id, "UNIT_RETURNED",
+                            f"Unit #{unit_id} returned to base — Available for next mission.", unit_id)
+        push_sse(f"[Unit Returned] Unit #{unit_id} back at base — Available for next mission.")
+
+        # ── Step 4: Mark incident Resolved (admission completed, not preempted) ──
+        #    _complete_admission already returned True above, so this incident
+        #    finished its full timer. Guard on Rescue_Complete so a concurrent
+        #    override can't be clobbered.
+        conn = get_connection()
         conn.execute(
-            "UPDATE incidents SET status='Resolved' WHERE id=?", (incident_id,)
+            "UPDATE incidents SET status='Resolved' WHERE id=? AND status='Rescue_Complete'",
+            (incident_id,)
         )
         conn.commit()
-=======
-        conn.commit()
         conn.close()
-        _log_dispatch_event(incident_id, "UNIT_RETURNED",
-                            f"Unit #{unit_id} returned to base — Available for next mission.", unit_id)
-        push_sse(f"[Unit Returned] Unit #{unit_id} back at base — Available for next mission.")
 
-        # ── Step 3: Start admission simulation (10-minute delay) ──────────
-        _complete_admission(incident_id, resource_id, push_sse)
-
-        # Only mark Resolved + trigger resumptions if admission was NOT cancelled by override.
-        # If it was cancelled, _pause_incident_by_override already set status=PAUSED_BY_OVERRIDE
-        # on the *paused* incident; this incident itself stays at Rescue_Complete until here.
-        conn = get_connection()
-        inc_row = conn.execute(
-            "SELECT status FROM incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-        current_status = dict(inc_row)["status"] if inc_row else None
->>>>>>> origin/main
-        conn.close()
-        
-        _log_dispatch_event(incident_id, "UNIT_RETURNED",
-                            f"Unit #{unit_id} returned to base — Available for next mission.", unit_id)
-        push_sse(f"[Unit Returned] Unit #{unit_id} back at base — Available for next mission.")
-
-        # ── Step 4: Auto-Resume displaced missions ──────────
+        # ── Step 5: Auto-resume any incidents this one displaced ──────────
         _resume_paused_incidents(incident_id, push_sse)
 
-        # ── Step 5: Priority queue — dispatch highest-priority pending incident
+        # ── Step 6: Priority queue — dispatch highest-priority pending incident
         _dispatch_pending_by_priority(unit_id, push_sse)
-
-        if current_status == "Rescue_Complete":
-            conn = get_connection()
-            conn.execute(
-                "UPDATE incidents SET status='Resolved' WHERE id=?", (incident_id,)
-            )
-            conn.commit()
-            conn.close()
-            # Resume any incidents that were paused because this incident took their unit
-            _resume_paused_incidents(incident_id, push_sse)
 
     t = threading.Thread(target=_complete, daemon=True)
     t.start()
-
-
-<<<<<<< HEAD
-def _resume_paused_incidents(resolved_incident_id: int, push_sse):
-    """
-    Auto-resumption: When an overriding incident completes, it wakes up
-    any incidents it originally displaced, resetting their admission timer.
-    """
-    conn = get_connection()
-    paused = conn.execute(
-        "SELECT id, assigned_resource_id FROM incidents WHERE displaced_by_id=? AND status='PAUSED_BY_OVERRIDE'",
-        (resolved_incident_id,)
-    ).fetchall()
-
-    if not paused:
-        conn.close()
-        return
-
-    for p in paused:
-        pid = p["id"]
-        resource_id = p["assigned_resource_id"]
-
-        # 1. Update incident status back to In_Transit, clear override flags
-        conn.execute("UPDATE incidents SET status='In_Transit', displaced_by_id=NULL, paused_by_override=0 WHERE id=?", (pid,))
-
-        # 2. Reset victim status from Deferred back to In_Transit
-        conn.execute("UPDATE victims SET status='In_Transit' WHERE incident_id=? AND status='Deferred'", (pid,))
-
-        # 3. Per-victim audit logging for resume (DM Act 2005, Section 34)
-        v_rows = conn.execute("SELECT aadhar_id, name FROM victims WHERE incident_id=?", (pid,)).fetchall()
-        conn.commit()
-        conn.close()
-        for v in v_rows:
-            _write_audit(
-                pid, "Strategy Lead", "APPROVED",
-                f"Victim {v['name'] or 'Unknown'} (Aadhaar: {v['aadhar_id'] or 'N/A'}) resumed — "
-                f"admission timer reset to {ADMISSION_DELAY_SECONDS}s after override by Incident #{resolved_incident_id} cleared.",
-                citation="DM Act 2005, Section 34",
-                aadhar_id=v['aadhar_id'],
-            )
-        conn = get_connection()
-
-        # 4. Write Ledger event
-        _log_dispatch_event(pid, "RESUMED_FROM_OVERRIDE",
-                            f"Fleet unit freed by Incident #{resolved_incident_id}. Resetting admission timer to full {ADMISSION_DELAY_SECONDS}s check-in per DM Act safety protocols.")
-        push_sse(f"[OVERRIDE_RESUME] 🔄 Incident #{pid} unpaused. Admission timer restarting at full {ADMISSION_DELAY_SECONDS}s.")
-
-        # 5. Spin up fresh admission thread
-        def _resume(p_id=pid, r_id=resource_id):
-            completed = _complete_admission(p_id, r_id, push_sse)
-            if completed:
-                conn2 = get_connection()
-                conn2.execute("UPDATE incidents SET status='Resolved' WHERE id=?", (p_id,))
-                conn2.commit()
-                conn2.close()
-                push_sse(f"[Resolved] Incident #{p_id} formally resolved after preemption delay.")
-
-                # Check if this incident displaced anyone else (cascading resume)
-                _resume_paused_incidents(p_id, push_sse)
-
-        threading.Thread(target=_resume, daemon=True).start()
-
-    conn.commit()
-    conn.close()
 
 
 def _dispatch_pending_by_priority(unit_id: int, push_sse):
@@ -608,18 +511,20 @@ def _dispatch_pending_by_priority(unit_id: int, push_sse):
         if required_type != unit_type:
             continue  # This incident needs a different fleet
 
-        score, raw_score = priority_engine.score_incident(inc)
+        result = priority_engine.result_for_incident(inc)
         candidates.append({
             "incident": inc,
-            "score": score,
-            "raw_score": raw_score,
+            "score": result.score,
+            "raw_score": result.raw,
+            "tier": int(result.tier),
         })
 
     if not candidates:
         return
 
-    # 4. Sort by highest score (descending), raw score tie-break
-    candidates.sort(key=lambda c: (-c["score"], -c["raw_score"]))
+    # 4. Tier-aware ordering: ULTRA mass-casualty first, then score, then raw
+    #    tie-break (fix #2 — ULTRA actually jumps the queue, not just decoration).
+    candidates.sort(key=lambda c: (c["tier"], c["score"], c["raw_score"]), reverse=True)
     best = candidates[0]
     inc = best["incident"]
     iid = inc["id"]
@@ -683,7 +588,8 @@ def _dispatch_pending_by_priority(unit_id: int, push_sse):
 
     # 7. Schedule rescue + admission
     _schedule_rescue_complete(assignment_id, unit_id, iid, eta, resource_id, push_sse)
-=======
+
+
 def _pause_incident_by_override(paused_iid: int, new_iid: int, new_score: float, push_sse):
     """
     Pauses a displaced incident when a higher-priority override takes its rescue unit.
@@ -841,7 +747,6 @@ def _restart_admission_for_paused(paused_iid: int):
             conn3.close()
 
     threading.Thread(target=_do_resume, daemon=True).start()
->>>>>>> origin/main
 
 
 def _get_agencies(category: str) -> list:
@@ -925,19 +830,8 @@ FLOOD_AGENCY_MAP = {
 
 
 def _compute_eta(distance_km: float, flood_level: int) -> float:
-    """Terrain-aware ETA: T_est = (d/v)*60 + B + T_f (minutes)."""
-    B = 10  # buffer
-    if flood_level == 0:
-        v, T_f = 30, 0
-    elif flood_level == 1:
-        v, T_f = 30, 0
-    elif flood_level == 2:
-        v, T_f = 15, 5
-    elif flood_level == 3:
-        v, T_f = 10, 15
-    else:  # 4-5 helicopter/army
-        v, T_f = 120, 20  # aerial
-    return round((distance_km / v) * 60 + B + T_f, 1)
+    """Terrain-aware ETA — delegates to the single shared formula in haversine."""
+    return terrain_eta(distance_km, flood_level)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1314,17 +1208,13 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
     if unit_type and fleet_status.get(unit_type, {}).get("available", 1) == 0:
         active_missions = _get_active_mission_contexts(unit_type)
         if active_missions:
-            inc_input = {
-                "hazard":     emergency_type,
-                "medical":    [incident.get("severity", "low")] * max(1, incident.get("medical_cnt", 1)),
-                "vulnerable": "disability" if incident.get("is_disability") else "standard",
-                "env": "camp" if flood_level > 0 else "home",
-            }
-            override_result = priority_engine.evaluate_multi_override(inc_input, active_missions)
-            fleet_check_msg = (fleet_check_msg or "") + f" | Override: S_new={override_result['s_new']} vs Σ_cost={override_result['total_residual_cost']}"
+            # Pass the real incident dict so the engine scores flood_level + all
+            # victims; evaluation is now PAIRWISE against the weakest active mission.
+            override_result = priority_engine.evaluate_multi_override(incident, active_missions)
+            fleet_check_msg = (fleet_check_msg or "") + f" | Override: S_new={override_result['s_new']} vs weakest_cost={override_result['total_residual_cost']}"
             push_sse(
                 f"[Priority Engine] Override check: S_new={override_result['s_new']} vs "
-                f"Σ_cost={override_result['total_residual_cost']} → "
+                f"weakest_cost={override_result['total_residual_cost']} → "
                 f"{'OVERRIDE APPROVED ✓' if override_result['override_approved'] else 'HOLD — insufficient priority ✗'}"
             )
 
@@ -1356,137 +1246,54 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
             if override_result.get("override_approved"):
                 unit = _get_deployed_unit(unit_type, incident["lat"], incident["lon"])
                 if unit:
-<<<<<<< HEAD
                     active_id = unit.get("current_incident_id")
-                    if active_id:
-                        s_active_val = unit.get("active_score", "?")
+                    active_score = unit.get("active_score", 0.0)
 
-                        # ── FLEET-WIDE SCORE GUARD ────────────────────────────
-                        # Compare the new incident against ALL active missions
-                        # for this specific fleet.  We log every active mission's
-                        # score for full transparency, and only allow override if
-                        # S_new > the score of the unit being displaced.
-                        fleet_missions = _get_active_mission_contexts(unit_type)
-                        all_fleet_scores = [m["score"] for m in fleet_missions]
-
+                    # ── SCORE GUARD ───────────────────────────────────────────
+                    # _get_deployed_unit() returns the LOWEST-priority deployed
+                    # mission for this fleet. Never preempt a mission whose score
+                    # is >= the new incident's — that would displace a higher- or
+                    # equal-priority rescue. (DM Act 2005 Sec 30.)
+                    if active_id and final_score <= active_score:
                         push_sse(
-                            f"[Fleet Comparison] New S={final_score} vs "
-                            f"all {unit_type} active scores: {all_fleet_scores}"
+                            f"[Override REJECTED] New Incident #{iid} score "
+                            f"({final_score}) <= active Incident #{active_id} "
+                            f"score ({active_score}). Cannot preempt a higher-priority mission."
                         )
-
-                        try:
-                            _s_active_numeric = float(s_active_val)
-                        except (TypeError, ValueError):
-                            _s_active_numeric = 0.0
-
-                        if final_score <= _s_active_numeric:
-                            push_sse(
-                                f"[Override REJECTED] New Incident #{iid} score "
-                                f"({final_score}) <= active Incident #{active_id} "
-                                f"score ({s_active_val}). Cannot preempt a "
-                                f"higher-priority mission. Queuing new incident."
-                            )
-                            _write_audit(
-                                iid, "Strategy Lead", "REJECTED",
-                                f"Override rejected: S_new={final_score} <= "
-                                f"S_active={s_active_val} for Incident #{active_id}. "
-                                f"All {unit_type} fleet scores: {all_fleet_scores}. "
-                                f"DM Act 2005 Sec 30 prohibits displacing higher-"
-                                f"severity missions.",
-                                citation=DM_ACT_CITATIONS["override"],
-                                aadhar_id=aadhar_id,
-                                fleet_check=fleet_check_msg,
-                            )
-                            unit = None
-                            active_id = None
-
-                        if active_id:  # only proceed if score guard passed
-                            conn_s = get_connection()
-                            active_inc = conn_s.execute("SELECT * FROM incidents WHERE id=?", (active_id,)).fetchone()
-                            conn_s.close()
-
-                            override_msg = (
-                                f"PRIORITY OVERRIDE: Incident #{iid} (Score: {final_score}) "
-                                f"preempts Incident #{active_id} (Score: {s_active_val}). "
-                                f"Fleet scores: {all_fleet_scores}. "
-                                f"S_new({final_score}) > S_active({s_active_val}) = TRUE"
-                            )
-                            push_sse(f"[Override] {override_msg}")
-
-                            # 1. Cancel the active mock sleep via Event interrupt (thread-safe)
-                            with _ADMISSION_LOCK:
-                                if active_id in ADMISSION_EVENTS:
-                                    ADMISSION_EVENTS[active_id].set()
-
-                            # 2. Update DB state — pause incident + flag override
-                            conn_u = get_connection()
-                            conn_u.execute(
-                                "UPDATE incidents SET status='PAUSED_BY_OVERRIDE', displaced_by_id=?, paused_by_override=1 WHERE id=?",
-                                (iid, active_id)
-                            )
-                            # Set victim status to Deferred
-                            conn_u.execute(
-                                "UPDATE victims SET status='Deferred' WHERE incident_id=? AND status IN ('In_Transit','Reported')",
-                                (active_id,)
-                            )
-                            displaced_aadhar = dict(active_inc).get("aadhar_id") if active_inc else "Unknown"
-
-                            # Per-victim audit logging (DM Act 2005, Section 34)
-                            victim_rows = conn_u.execute(
-                                "SELECT aadhar_id, name FROM victims WHERE incident_id=?", (active_id,)
-                            ).fetchall()
-                            conn_u.commit()
-                            conn_u.close()
-
-                            for v in victim_rows:
-                                _write_audit(
-                                    active_id, "Strategy Lead", "OVERRIDE",
-                                    f"Victim {v['name'] or 'Unknown'} (Aadhaar: {v['aadhar_id'] or 'N/A'}) deferred — "
-                                    f"incident paused by higher-priority Incident #{iid} "
-                                    f"(S_new={final_score} > S_active={s_active_val}).",
-                                    citation="DM Act 2005, Section 34",
-                                    aadhar_id=v['aadhar_id'],
-                                )
-
-                            _log_dispatch_event(
-                                iid, "OVERRIDE",
-                                f"Unit {unit['name']} reassigned from Incident #{active_id} "
-                                f"(S_active={s_active_val}, Progress={s_active_progress:.0%}). "
-                                f"Legal: DM Act 2005 Sec 34. Timer resets to {ADMISSION_DELAY_SECONDS}s on resume.",
-                                unit["id"]
-                            )
-                            _write_audit(
-                                iid, "Strategy Lead", "OVERRIDE",
-                                f"{override_msg} Unit {unit['name']} displaced from Active ID {active_id} "
-                                f"(Aadhaar: {displaced_aadhar}). Lowest-priority mission selected for preemption. "
-                                f"{ADMISSION_DELAY_SECONDS}s Timer Reset enforced for safety.",
-                                citation="DM Act 2005 Section 34",
-                                aadhar_id=aadhar_id,
-                                fleet_check=fleet_check_msg,
-                            )
-=======
-                    push_sse(
-                        f"[Override] Priority override approved — reassigning "
-                        f"{unit['name']} from active mission #{unit.get('current_incident_id', '?')}."
-                    )
-                    _log_dispatch_event(
-                        iid, "OVERRIDE",
-                        f"Unit {unit['name']} reassigned via priority override (Score={final_score}). "
-                        f"{fleet_check_msg}. Legal: {DM_ACT_CITATIONS['override']}",
-                        unit["id"]
-                    )
-                    _write_audit(
-                        iid, "Strategy Lead", "OVERRIDE",
-                        f"Fleet override executed: {unit['name']} reassigned. {fleet_check_msg}",
-                        citation=DM_ACT_CITATIONS["override"],
-                        aadhar_id=aadhar_id,
-                        fleet_check=fleet_check_msg,
-                    )
-                    # Pause the displaced incident and cancel its admission timer
-                    displaced_incident_id = unit.get('current_incident_id')
-                    if displaced_incident_id:
-                        _pause_incident_by_override(displaced_incident_id, iid, final_score, push_sse)
->>>>>>> origin/main
+                        _write_audit(
+                            iid, "Strategy Lead", "REJECTED",
+                            f"Override rejected: S_new={final_score} <= S_active={active_score} "
+                            f"for Incident #{active_id}. DM Act 2005 Sec 30 prohibits displacing "
+                            f"higher-severity missions.",
+                            citation=DM_ACT_CITATIONS["override"],
+                            aadhar_id=aadhar_id,
+                            fleet_check=fleet_check_msg,
+                        )
+                        unit = None
+                    else:
+                        push_sse(
+                            f"[Override] Priority override approved — reassigning "
+                            f"{unit['name']} from active mission #{active_id} "
+                            f"(S_new={final_score} > S_active={active_score})."
+                        )
+                        _log_dispatch_event(
+                            iid, "OVERRIDE",
+                            f"Unit {unit['name']} reassigned via priority override "
+                            f"(S_new={final_score} > S_active={active_score}). "
+                            f"{fleet_check_msg}. Legal: {DM_ACT_CITATIONS['override']}",
+                            unit["id"]
+                        )
+                        _write_audit(
+                            iid, "Strategy Lead", "OVERRIDE",
+                            f"Fleet override executed: {unit['name']} reassigned from Incident "
+                            f"#{active_id} (S_new={final_score} > S_active={active_score}). {fleet_check_msg}",
+                            citation=DM_ACT_CITATIONS["override"],
+                            aadhar_id=aadhar_id,
+                            fleet_check=fleet_check_msg,
+                        )
+                        # Pause the displaced incident and cancel its admission timer
+                        if active_id:
+                            _pause_incident_by_override(active_id, iid, final_score, push_sse)
                 else:
                     push_sse(f"[WARNING] Override approved but no {unit_type} unit found (all missions >70% complete). Requesting mutual aid.")
             else:
