@@ -4,11 +4,24 @@ seed.py — Populates the Sentinel-AI v2.0 DB with Thiruvananthapuram (TVM) data
 Tables seeded:
   • agencies        → from data/coordinates.csv (+ KWA, NDRF, Navy, Army)
   • resources       → hospitals + categorised shelters
-  • rescue_units    → synthetic fleet (Fire/Rescue, Fishermen, NDRF, IAF/Navy, Army)
+  • rescue_units    → coastal rescue fleet grounded at real TVM fishing harbours
   • fraud_db        → 10 synthetic blacklisted Aadhar IDs
 
 Run once (idempotent) after init_db():
   python seed.py
+
+──────────────────────────────────────────────────────────────────────────────
+DATA PROVENANCE  (read before treating any of this as operational truth)
+──────────────────────────────────────────────────────────────────────────────
+Asset *locations* below are modelled from publicly-known Kerala geography —
+real fishing harbours / landing centres (Vizhinjam, Poovar, Muthalapozhi,
+Poonthura, Valiyathura …), hospitals, and district facilities. Coordinates are
+APPROXIMATE (harbour-mouth / facility centroid, ~100 m accuracy) and are NOT
+sourced from KSDMA's authoritative "Consolidated Boat Details" / ERV registry,
+which is not publicly downloadable. Unit *names, crew sizes and capacities are
+illustrative* — they do not represent the actual fleet stationed at each site.
+Inspired by KSDMA's resource-directory structure (sdma.kerala.gov.in); not an
+official feed. Replace with the real registry before any live deployment.
 """
 
 import os
@@ -87,7 +100,8 @@ RESCUE_UNIT_SEED = [
     ("TVM Fire Dinghy-1",    "Fire_Rescue", "Dinghy",           2,   5, 8.4938, 76.9535),
     ("TVM Fire Dinghy-2",    "Fire_Rescue", "Dinghy",           2,   5, 8.4878, 76.9182),
     ("Attingal Dinghy",      "Fire_Rescue", "Dinghy",           2,   5, 8.6925, 76.8152),
-    # Fishermen (Operation Jalaraksha)
+    # Fishermen (Operation Jalaraksha) — based at real TVM-coast fishing
+    # harbours / landing centres. Coords ≈ harbour mouth (approximate, public).
     ("Vizhinjam Fishermen-1","Fishermen",   "Fishermen_Boat",   5,  35, 8.3815, 76.9935),
     ("Vizhinjam Fishermen-2","Fishermen",   "Fishermen_Boat",   5,  30, 8.3815, 76.9935),
     ("Poovar Fishermen-1",   "Fishermen",   "Fishermen_Boat",   4,  25, 8.3185, 77.0652),
@@ -95,7 +109,13 @@ RESCUE_UNIT_SEED = [
     ("Varkala Fishermen",    "Fishermen",   "Fishermen_Boat",   6,  50, 8.7350, 76.7110),
     ("Kollam Road Fishermen","Fishermen",   "Fishermen_Boat",   5,  40, 8.7615, 76.7932),
     ("Kovalam Fishermen",    "Fishermen",   "Fishermen_Boat",   4,  20, 8.3930, 76.9800),
-    ("Anchuthengu Fishermen","Fishermen",   "Fishermen_Boat",   5,  30, 8.6750, 76.6900),
+    # Anchuthengu (Anjengo) is a coastal landing centre — prior 76.6900 sat
+    # ~7 km inland; corrected to the harbour at ≈8.668, 76.762.
+    ("Anchuthengu Fishermen","Fishermen",   "Fishermen_Boat",   5,  30, 8.6680, 76.7620),
+    # Added real harbours rounding out TVM-district coastal coverage:
+    ("Muthalapozhi Fishermen","Fishermen",  "Fishermen_Boat",   6,  45, 8.6550, 76.7850),  # major harbour, Perumathura
+    ("Poonthura Fishermen",  "Fishermen",   "Fishermen_Boat",   5,  30, 8.4510, 76.9400),  # 2018-flood affected village
+    ("Valiyathura Fishermen","Fishermen",   "Fishermen_Boat",   4,  25, 8.4630, 76.9270),  # pier landing centre
     # NDRF — OBM Power Boats / Divers
     ("NDRF Squad Alpha",     "NDRF",        "OBM_Boat",         7,  20, 8.5100, 76.9500),
     ("NDRF Squad Bravo",     "NDRF",        "OBM_Boat",         7,  20, 8.5100, 76.9500),
@@ -209,6 +229,8 @@ def seed():
     print(f"[SEED] {len(HOSPITAL_SEED)} hospitals + {len(SHELTER_SEED)} shelters")
     print(f"[SEED] {len(RESCUE_UNIT_SEED)} rescue units")
     print(f"[SEED] {len(FRAUD_AADHAR_SEED)} fraud Aadhar IDs")
+    print("[SEED] NOTE: asset locations modelled from public Kerala geography "
+          "(approx coords) - NOT the authoritative KSDMA boat/ERV registry.")
     print("[SEED] Done.")
 
 

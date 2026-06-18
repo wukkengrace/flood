@@ -1,29 +1,39 @@
 @import "tailwindcss";
 
+/*
+ * GIGW-aligned government portal theme (Guidelines for Indian Government
+ * Websites). Flat panels, hairline borders, squared corners, restrained
+ * motion. Blue + white base with India saffron/green accents. Severity/alert
+ * band colours (--color-*) are kept verbatim so incident triage visuals and the
+ * IMD/KSDMA bands stay consistent with the backend.
+ */
 @layer base {
   :root {
-    --bg-light: #F8F9FA;
-    --surface: #FFFFFF;
-    --surface-alt: #F0F2F5;
-    --border: #DEE2E6;
-    --border-dark: #CED4DA;
+    --bg-light: #eef1f6;       /* cool institutional page background */
+    --surface: #ffffff;
+    --surface-alt: #f3f6fa;
+    --border: #c8d2de;
+    --border-dark: #aab6c4;
 
-    --primary: #1A237E;
-    --primary-light: #3949AB;
-    --secondary: #006241;
-    --alert: #D32F2F;
+    --primary: #11357a;        /* government navy (header / nav band) */
+    --primary-light: #1c5d99;  /* government blue (links / active) */
+    --secondary: #006241;      /* institutional green */
+    --saffron: #ff9933;        /* India saffron — accents + tricolor */
+    --india-green: #138808;    /* India green — tricolor */
+    --alert: #c1121f;          /* gov red — chrome warnings */
     --gold: #FFD700;
 
-    --text-primary: #1A1A2E;
-    --text-secondary: #5A6070;
-    --text-muted: #8C919A;
+    --text-primary: #1f2733;
+    --text-secondary: #54606e;
+    --text-muted: #7a8694;
 
+    /* Severity / IMD alert band colours — DO NOT recolour (backend-aligned) */
     --color-critical: #D32F2F;
     --color-high: #E65100;
     --color-medium: #F57F17;
     --color-low: #2E7D32;
 
-    --font-sans: 'Inter', system-ui, sans-serif;
+    --font-sans: 'Segoe UI', system-ui, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
   }
 
   body {
@@ -38,122 +48,133 @@
     font-family: var(--font-sans);
     font-weight: 700;
   }
+
+  /* Accessibility: visible focus ring for keyboard users (GIGW requirement). */
+  :focus-visible {
+    outline: 2px solid var(--saffron);
+    outline-offset: 1px;
+  }
+
+  /* Skip-to-content link — off-screen until focused. */
+  .skip-link {
+    position: absolute;
+    left: -999px;
+    top: 0;
+    z-index: 10000;
+    background: var(--primary);
+    color: #fff;
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+  .skip-link:focus {
+    left: 8px;
+    top: 8px;
+  }
+
+  /* India tricolor accent strip. */
+  .gov-tricolor {
+    height: 3px;
+    background: linear-gradient(
+      to bottom,
+      var(--saffron) 0 33.33%,
+      #ffffff 33.33% 66.66%,
+      var(--india-green) 66.66% 100%
+    );
+  }
 }
 
 @layer components {
-  /* ── Government Portal Card ─────────────────────────────────────────── */
+  /* ── Government panel (flat, hairline border, squared corners) ─────────── */
   .gov-card {
     background-color: var(--surface);
     border: 1px solid var(--border);
-    @apply rounded-xl shadow-[0_4px_20px_rgba(0,0,0,0.05)] relative overflow-hidden;
+    @apply rounded-none relative;
+  }
+
+  /* Panel with a top accent rule — used for grouped sections. */
+  .gov-panel {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 2px solid var(--primary);
+    @apply rounded-none relative;
   }
 
   .btn-primary {
-    @apply relative overflow-hidden bg-[#1A237E] text-white px-4 py-2 rounded-lg font-semibold tracking-wide text-[12px] uppercase transition-all duration-300 hover:bg-[#3949AB] hover:shadow-lg active:scale-95;
+    @apply bg-[var(--primary)] text-white px-4 py-2 rounded-none font-semibold tracking-wide text-[12px] uppercase transition-colors duration-150 hover:bg-[var(--primary-light)] active:translate-y-[1px];
   }
 
   .btn-success {
-    @apply relative overflow-hidden bg-[#006241] text-white px-4 py-2 rounded-lg font-semibold tracking-wide text-[12px] uppercase transition-all duration-300 hover:bg-[#00783E] hover:shadow-lg active:scale-95;
+    @apply bg-[var(--secondary)] text-white px-4 py-2 rounded-none font-semibold tracking-wide text-[12px] uppercase transition-colors duration-150 hover:bg-[#00783E] active:translate-y-[1px];
   }
 
   .input-field {
-    @apply bg-white border border-[#DEE2E6] rounded-md text-[#1A1A2E] px-3 py-2 text-sm w-full focus:outline-none focus:border-[#1A237E] focus:ring-1 focus:ring-[#1A237E] transition-all;
+    @apply bg-white border border-[var(--border-dark)] rounded-none text-[var(--text-primary)] px-3 py-2 text-sm w-full focus:outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] transition-colors;
   }
 
-  /* ── SOS Chatbot Styles ──────────────────────────────────────────────── */
+  /* ── SOS Chatbot Styles (flattened to match gov theme) ────────────────── */
   .sos-input {
-    @apply bg-white border border-[#DEE2E6] rounded-xl text-[#1A1A2E] px-4 py-3 text-sm w-full focus:outline-none focus:border-[#1A237E] focus:ring-1 focus:ring-[#1A237E] transition-all;
+    @apply bg-white border border-[var(--border-dark)] rounded-none text-[var(--text-primary)] px-4 py-3 text-sm w-full focus:outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] transition-colors;
   }
 
   .sos-btn {
-    @apply bg-[#1A237E] text-white px-6 py-3 rounded-xl font-semibold tracking-wide text-xs uppercase transition-all duration-300 hover:bg-[#3949AB] hover:shadow-lg active:scale-95;
+    @apply bg-[var(--primary)] text-white px-6 py-3 rounded-none font-semibold tracking-wide text-xs uppercase transition-colors duration-150 hover:bg-[var(--primary-light)] active:translate-y-[1px];
   }
 
   .sos-btn-secondary {
-    @apply bg-[#F0F2F5] text-[#5A6070] border border-[#DEE2E6] px-6 py-3 rounded-xl font-semibold tracking-wide text-xs uppercase transition-all duration-300 hover:bg-[#E9ECEF] hover:text-[#1A1A2E] active:scale-95;
+    @apply bg-[var(--surface-alt)] text-[var(--text-secondary)] border border-[var(--border)] px-6 py-3 rounded-none font-semibold tracking-wide text-xs uppercase transition-colors duration-150 hover:bg-[#E9ECEF] hover:text-[var(--text-primary)] active:translate-y-[1px];
   }
 
   .sos-input-area {
-    @apply flex gap-3 p-4 bg-white border border-[#DEE2E6] rounded-2xl shadow-[0_4px_20px_rgba(0,0,0,0.05)];
+    @apply flex gap-3 p-4 bg-white border border-[var(--border)] rounded-none;
   }
 
   /* ── Coordinate Display ──────────────────────────────────────────────── */
   .coord-display {
-    @apply bg-[#F0F2F5] border border-[#DEE2E6] rounded-xl p-4;
+    @apply bg-[var(--surface-alt)] border border-[var(--border)] rounded-none p-4;
   }
 
   .coord-readout {
-    @apply bg-white border-2 border-[#FFD700]/60 rounded-xl p-4 shadow-[0_4px_16px_rgba(255,215,0,0.1)];
+    @apply bg-white border-l-2 border-l-[var(--secondary)] border-y border-r border-[var(--border)] rounded-none p-4;
   }
 
   /* ── Notification Toast ──────────────────────────────────────────────── */
   .notification-toast {
-    @apply fixed top-20 right-6 z-[9000] max-w-md;
-    @apply bg-white border border-[#DEE2E6] border-l-4 border-l-[#1A237E] rounded-xl p-4;
-    @apply shadow-[0_8px_32px_rgba(0,0,0,0.12)];
-    animation: toast-slide-in 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+    @apply fixed top-24 right-6 z-[9000] max-w-md;
+    @apply bg-white border border-[var(--border)] border-l-4 border-l-[var(--primary)] rounded-none p-4 shadow-md;
+    animation: toast-slide-in 0.4s ease-out;
   }
 }
 
-/* ── Animations ────────────────────────────────────────────────────────── */
+/* ── Animations (kept for SOS chat; gated by reduced-motion below) ───────── */
 
-@keyframes pulse-glow {
-  0%, 100% {
-    opacity: 1;
-    box-shadow: 0 0 15px currentColor;
-  }
-  50% {
-    opacity: .5;
-    box-shadow: 0 0 5px currentColor;
-  }
-}
-
-/* Chat bubble entrance */
 @keyframes chat-bubble-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+  from { opacity: 0; transform: translateY(12px) scale(0.97); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
 }
+.chat-bubble-enter { animation: chat-bubble-in 0.35s cubic-bezier(0.16, 1, 0.3, 1); }
 
-.chat-bubble-enter {
-  animation: chat-bubble-in 0.35s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-/* Typing dots */
 @keyframes typing-bounce {
-  0%, 60%, 100% {
-    transform: translateY(0);
-    opacity: 0.4;
-  }
-  30% {
-    transform: translateY(-6px);
-    opacity: 1;
-  }
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30%           { transform: translateY(-6px); opacity: 1; }
 }
+.typing-dot { animation: typing-bounce 1.2s ease-in-out infinite; }
 
-.typing-dot {
-  animation: typing-bounce 1.2s ease-in-out infinite;
-}
-
-/* Toast slide-in */
 @keyframes toast-slide-in {
-  from {
-    opacity: 0;
-    transform: translateX(60px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
+  from { opacity: 0; transform: translateX(60px); }
+  to   { opacity: 1; transform: translateX(0); }
 }
 
-/* Aadhaar green glow */
+/* Aadhaar valid — flat confirmation, no glow. */
 .aadhaar-valid {
-  box-shadow: 0 0 12px rgba(0, 98, 65, 0.35);
-  border-color: #006241 !important;
+  border-color: var(--secondary) !important;
+  box-shadow: inset 0 0 0 1px var(--secondary);
+}
+
+/* Respect reduced-motion preference (GIGW / WCAG). */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }

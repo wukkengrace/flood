@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from priority_engine import (
     engine, Victim, Tier, PriorityOverrideSystem, PriorityConfig,
+    IMD_ALERT_LEVELS, SEVERITY_TO_ALERT, PriorityResult,
 )
 
 
@@ -116,6 +117,52 @@ def test_vulnerability_bumps():
     disab = Victim(needs_medical=True, severity="medium", is_disability=True).acuity()
     assert child > plain and disab > plain
     assert Victim(needs_medical=True, severity="critical", is_disability=True).acuity() == 1.0  # capped
+
+
+# ── KSDMA/IMD colour band derived from the score (Step 2) ─────────────────────
+def test_alert_band_climbs_with_score():
+    # As severity/flood escalate, the official colour must climb Green→Red.
+    order = ["Green", "Yellow", "Orange", "Red"]
+    colors = [
+        engine.alert_for_incident(_inc(flood_level=0, medical_cnt=0, total_victims=1))["color"],          # green
+        engine.alert_for_incident(_inc(flood_level=1, medical_cnt=1, severity="Medium", total_victims=1))["color"],  # yellow
+        engine.alert_for_incident(_inc(flood_level=3, medical_cnt=1, severity="High", total_victims=1))["color"],    # orange
+        engine.alert_for_incident(_inc(flood_level=5, medical_cnt=1, severity="Critical", total_victims=1))["color"],# red
+    ]
+    idx = [order.index(c) for c in colors]
+    assert idx == sorted(idx), f"colour band not monotonic with severity: {colors}"
+    assert colors[0] == "Green" and colors[-1] == "Red", colors
+
+
+def test_ultra_is_always_red():
+    ultra = _inc(flood_level=1, medical_cnt=0, total_victims=50, priority="ULTRA_PRIORITY")
+    assert engine.result_for_incident(ultra).tier == Tier.ULTRA
+    # Even with a low per-victim acuity, ULTRA must read Red.
+    assert engine.alert_for_incident(ultra)["color"] == "Red"
+
+
+def test_alert_level_shape_and_breakdown():
+    a = engine.alert_for_incident(_inc(flood_level=5, medical_cnt=1, severity="Critical"))
+    assert set(a) == {"color", "label", "action"}
+    assert a["label"] == IMD_ALERT_LEVELS["Red"]["label"]
+    # The colour is also embedded in the score breakdown for the ledger/UI.
+    res = engine.result_for_incident(_inc(flood_level=5, medical_cnt=1, severity="Critical"))
+    assert res.breakdown["alert_color"] == "Red"
+
+
+def test_severity_to_alert_map_is_complete():
+    assert SEVERITY_TO_ALERT == {"critical": "Red", "high": "Orange",
+                                 "medium": "Yellow", "low": "Green"}
+    assert set(SEVERITY_TO_ALERT.values()) <= set(IMD_ALERT_LEVELS)
+
+
+def test_alert_band_cutoffs_are_tunable():
+    # Re-banding via config must not touch the score, only the label.
+    strict = PriorityOverrideSystem(PriorityConfig(alert_red=200.0, alert_orange=200.0,
+                                                   alert_yellow=200.0))
+    r = PriorityResult(Tier.STANDARD, 100.0, 100.0)
+    assert engine.alert_color(r.tier, r.score) == "Red"     # default cutoffs
+    assert strict.alert_color(r.tier, r.score) == "Green"   # impossible cutoffs → Green
 
 
 def _run():

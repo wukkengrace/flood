@@ -12,6 +12,7 @@ low-ETA units. Uses scipy's linear_sum_assignment (true Hungarian) when present;
 falls back to a greedy global-min matching otherwise. Pure / dependency-injected
 (no DB or engine imports) so it is trivially unit-testable.
 """
+from collections import defaultdict
 from typing import Callable, Any, List, Tuple
 
 try:
@@ -68,4 +69,47 @@ def assign(
             "eta": eta_fn(units[i], incidents[j]),
             "cost": round(cost[i][j], 2),
         })
+    return out
+
+
+def assign_banded(
+    units: List[Any],
+    incidents: List[Any],
+    eta_fn: Callable[[Any, Any], float],
+    score_fn: Callable[[Any], float],
+    band_fn: Callable[[Any], Any],
+    priority_weight: float = DEFAULT_PRIORITY_WEIGHT,
+) -> List[dict]:
+    """
+    Triage-aware allocation for scarce fleets.
+
+    A pure ETA-minus-priority blend can let a *near low-priority* incident starve
+    a *far high-priority* one when the ETA gap exceeds the priority discount. Under
+    saturation that is the wrong call for life-safety: we must serve the most urgent
+    incidents first, even if they are farther away.
+
+    band_fn(incident) -> orderable band key (HIGHER = more urgent, e.g.
+    (tier, colour_rank)). Incidents are grouped by band and units are allocated
+    band-by-band, most-urgent first. Within a band, `assign` minimises ETA (with the
+    usual small priority nudge). Consequence: when units run out, only lower bands go
+    unserved, never a higher one. With units >= incidents this is identical to a
+    single global `assign` (every band gets matched).
+
+    Returns the same {unit, incident, eta, cost} dicts as `assign`.
+    """
+    if not units or not incidents:
+        return []
+    groups = defaultdict(list)
+    for inc in incidents:
+        groups[band_fn(inc)].append(inc)
+
+    out: List[dict] = []
+    remaining = list(units)
+    for band in sorted(groups, reverse=True):          # most-urgent band first
+        if not remaining:
+            break
+        matched = assign(remaining, groups[band], eta_fn, score_fn, priority_weight)
+        out += matched
+        used = {id(m["unit"]) for m in matched}
+        remaining = [u for u in remaining if id(u) not in used]
     return out

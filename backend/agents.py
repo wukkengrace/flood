@@ -46,7 +46,8 @@ from crewai import LLM
 from database import get_connection, claim_beds
 from haversine import nearest_resource, rank_resources, terrain_eta
 from priority_engine import engine as priority_engine, DM_ACT_CITATIONS
-from assignment import assign
+from assignment import assign, assign_banded
+import env_alerts
 
 # ── Configurable Admission Delay ──────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
@@ -323,6 +324,101 @@ def _place_victims_in_transit(incident_id: int):
     conn.close()
 
 
+_SEV_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+
+
+def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse) -> tuple:
+    """
+    Admit an incident's In_Transit victims under bed scarcity, HIGHEST-ACUITY FIRST.
+
+    When beds are scarce the scarce capacity must go to the most critical victims,
+    not to whoever's admission timer happened to fire first. This:
+      1. orders victims medical-first, then by severity (Critical -> Low),
+      2. claims beds at the primary resource (atomic) for as many as fit,
+      3. cascades any overflow to the next-nearest resource with capacity,
+      4. marks anyone with no bed anywhere as 'Deferred' (not falsely Admitted).
+
+    Returns (placed, deferred). claim_beds() is atomic, so concurrent admissions
+    can never over-allocate a resource past its capacity.
+    """
+    conn = get_connection()
+    inc = conn.execute("SELECT lat, lon FROM incidents WHERE id=?", (incident_id,)).fetchone()
+    inc = dict(inc) if inc else {"lat": None, "lon": None}
+    victims = [dict(v) for v in conn.execute(
+        "SELECT id, needs_medical, severity FROM victims WHERE incident_id=? AND status='In_Transit'",
+        (incident_id,)
+    ).fetchall()]
+    conn.close()
+    if not victims:
+        return (0, 0)
+
+    # Triage order: medical first, then severity, then id (stable / deterministic).
+    victims.sort(key=lambda v: (0 if v["needs_medical"] else 1,
+                                _SEV_RANK.get(v["severity"], 3), v["id"]))
+
+    # Candidates: primary first, then any other Active resource with capacity,
+    # nearest-first (cascade / re-routing when the primary fills up).
+    resources = _fetch_resources()
+    by_id = {r["id"]: r for r in resources}
+
+    def _dist(r):
+        if inc["lat"] is None:
+            return 0.0
+        return _haversine_km(inc["lat"], inc["lon"], r["lat"], r["lon"])
+
+    primary = by_id.get(primary_resource_id)
+    others = sorted((r for r in resources
+                     if r["id"] != primary_resource_id and r.get("cap_avail", 0) > 0),
+                    key=_dist)
+    candidates = ([primary] if primary else []) + others
+
+    idx = placed = 0
+    for res in candidates:
+        if idx >= len(victims):
+            break
+        got = claim_beds(res["id"], len(victims) - idx)   # atomic; beds actually secured
+        if got <= 0:
+            continue
+        chunk = victims[idx: idx + got]
+        med = [v["id"] for v in chunk if v["needs_medical"]]
+        shl = [v["id"] for v in chunk if not v["needs_medical"]]
+        conn = get_connection()
+        if med:
+            conn.execute(
+                "UPDATE victims SET status='Admitted', assigned_resource_id=?, "
+                "admission_time=CURRENT_TIMESTAMP, placed_at=? WHERE id IN (%s)"
+                % ",".join("?" * len(med)), (res["id"], res["name"], *med))
+        if shl:
+            conn.execute(
+                "UPDATE victims SET status='Sheltered', assigned_resource_id=?, "
+                "admission_time=CURRENT_TIMESTAMP, placed_at=? WHERE id IN (%s)"
+                % ",".join("?" * len(shl)), (res["id"], res["name"], *shl))
+        conn.commit(); conn.close()
+        if res["id"] != primary_resource_id:
+            push_sse(f"[Capacity] Re-routed {got} victim(s) from Incident #{incident_id} "
+                     f"to {res['name']} (nearer resource full).")
+            _log_dispatch_event(incident_id, "SHELTER_FALLBACK",
+                                f"Re-routed {got} victim(s) to {res['name']} — "
+                                f"resource #{primary_resource_id} full.")
+        idx += got
+        placed += got
+
+    deferred = 0
+    if idx < len(victims):
+        leftover = [v["id"] for v in victims[idx:]]
+        conn = get_connection()
+        conn.execute("UPDATE victims SET status='Deferred' WHERE id IN (%s)"
+                     % ",".join("?" * len(leftover)), tuple(leftover))
+        conn.commit(); conn.close()
+        deferred = len(leftover)
+        push_sse(f"[Capacity] {deferred} lower-acuity victim(s) from Incident #{incident_id} "
+                 f"DEFERRED — all nearby resources full.")
+        _log_dispatch_event(incident_id, "SHELTER_FALLBACK",
+                            f"{deferred} victim(s) DEFERRED (lowest-acuity first) — "
+                            f"no resource capacity available.")
+    return (placed, deferred)
+
+
 def _complete_admission(incident_id: int, resource_id: int, push_sse):
     """
     Simulate hospital/shelter check-in with configurable delay.
@@ -355,55 +451,24 @@ def _complete_admission(incident_id: int, resource_id: int, push_sse):
                             f"Admission timer cancelled for incident #{incident_id} — preempted by higher-priority override. Will reset to {ADMISSION_DELAY_SECONDS}s on resume.")
         return  # early exit — do NOT commit victims or decrement capacity
 
-    conn = get_connection()
     if resource_id:
-        # Look up resource name for placed_at column
-        resource_row = conn.execute("SELECT name FROM resources WHERE id=?", (resource_id,)).fetchone()
-        resource_name = resource_row["name"] if resource_row else None
-
-        # Medical victims → Admitted at Hospital
-        conn.execute(
-            """UPDATE victims SET status='Admitted', assigned_resource_id=?,
-               admission_time=CURRENT_TIMESTAMP, placed_at=?
-               WHERE incident_id=? AND needs_medical=1 AND status='In_Transit'""",
-            (resource_id, resource_name, incident_id)
-        )
-        # Non-medical victims → Sheltered
-        conn.execute(
-            """UPDATE victims SET status='Sheltered', assigned_resource_id=?,
-               admission_time=CURRENT_TIMESTAMP, placed_at=?
-               WHERE incident_id=? AND needs_medical=0 AND status='In_Transit'""",
-            (resource_id, resource_name, incident_id)
-        )
-        # NOW claim resource capacity (only after admission completes).
-        # claim_beds runs the decrement + capacity guard in a single atomic
-        # UPDATE on its own transaction, so concurrent admissions can't
-        # over-allocate. We commit/close this conn first to avoid a write lock.
-        victim_count = conn.execute(
-            "SELECT COUNT(*) FROM victims WHERE incident_id=? AND assigned_resource_id=?",
-            (incident_id, resource_id)
-        ).fetchone()[0]
-        conn.commit()
-        conn.close()
-
-        claimed = claim_beds(resource_id, victim_count)
-        if claimed < victim_count:
-            push_sse(f"[Capacity] ⚠️ Resource #{resource_id} short {victim_count - claimed} bed(s) "
-                     f"for Incident #{incident_id} — admitted at remaining capacity, resource now Full.")
-            _log_dispatch_event(incident_id, "SHELTER_FALLBACK",
-                                f"Resource #{resource_id} capacity shortfall: claimed {claimed}/{victim_count}.")
+        # Priority-aware admission: highest-acuity victims get the scarce beds,
+        # overflow cascades to the next-nearest resource, the rest are Deferred.
+        placed, deferred = _place_victims_priority(incident_id, resource_id, push_sse)
 
         conn = get_connection()
-        # Fix: Update victims_rescued counter in rescue_unit_assignments
+        # victims_rescued counts everyone the unit pulled out (incl. those Deferred
+        # for a bed — they were rescued, just awaiting admission capacity).
         total_rescued = conn.execute(
             "SELECT COUNT(*) FROM victims WHERE incident_id=?", (incident_id,)
         ).fetchone()[0]
         conn.execute(
-            "UPDATE rescue_unit_assignments SET victims_rescued=? WHERE incident_id=? AND status IN ('Dispatched','Rescue_Complete','Returned')",
+            "UPDATE rescue_unit_assignments SET victims_rescued=? WHERE incident_id=? "
+            "AND status IN ('Dispatched','Rescue_Complete','Returned')",
             (total_rescued, incident_id)
         )
-    conn.commit()
-    conn.close()
+        conn.commit()
+        conn.close()
 
     _log_dispatch_event(incident_id, "ADMISSION_COMPLETE",
                         f"Admission complete. Resource #{resource_id} capacity decremented.")
@@ -570,6 +635,17 @@ def _assignment_priority(inc: dict) -> float:
     return r.score + (_ULTRA_ASSIGN_BONUS if int(r.tier) == 1 else 0.0)
 
 
+# Triage band ordering for scarce-fleet allocation: ULTRA tier first, then by the
+# official IMD/KSDMA colour (Red > Orange > Yellow > Green). HIGHER = more urgent.
+_BAND_RANK = {"Green": 0, "Yellow": 1, "Orange": 2, "Red": 3}
+
+
+def _priority_band(inc: dict):
+    """(tier, colour_rank) band key — units are allocated to higher bands first."""
+    r = priority_engine.result_for_incident(inc)
+    return (int(r.tier), _BAND_RANK.get(r.breakdown.get("alert_color", "Green"), 0))
+
+
 def compute_allocation_plan(unit_type: str = None) -> list:
     """
     Solve the global min-cost (Hungarian) assignment of AVAILABLE units to PENDING
@@ -587,12 +663,21 @@ def compute_allocation_plan(unit_type: str = None) -> list:
     ).fetchall()]
     conn.close()
 
+    # Step 3: fold each incident's district environmental warning into its score/band
+    # so the allocator triages on the SAME band shown in /api/incidents (consistency).
+    for inc in pend:
+        inc["env_hazard"] = env_alerts.env_hazard_for(inc.get("lat"), inc.get("lon"))
+
     types = {unit_type} if unit_type else {u["unit_type"] for u in units}
     plan = []
     for t in types:
         u_t = [u for u in units if u["unit_type"] == t]
         i_t = [i for i in pend if _required_unit_type(i) == t]
-        plan += assign(u_t, i_t, _assignment_eta, _assignment_priority)
+        # Banded (triage) allocation: when units of this fleet are scarcer than the
+        # incidents needing them, the most urgent bands are served first; ETA is
+        # optimised within a band. Prevents a near low-priority call from starving a
+        # far critical one under saturation.
+        plan += assign_banded(u_t, i_t, _assignment_eta, _assignment_priority, _priority_band)
     return plan
 
 

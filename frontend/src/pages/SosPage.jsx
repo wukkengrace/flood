@@ -26,13 +26,13 @@ function ChatBubble({ from, children, animate }) {
   return (
     <div className={`flex ${isBot ? "justify-start" : "justify-end"} mb-4 ${animate ? "chat-bubble-enter" : ""}`}>
       <div
-        className={`max-w-[85%] px-4 py-3 rounded-2xl text-sm leading-relaxed ${
+        className={`max-w-[85%] px-4 py-3 rounded-none text-sm leading-relaxed ${
           isBot
-            ? "bg-[#F0F2F5] border border-[#DEE2E6] text-[#1A1A2E] rounded-bl-md"
-            : "bg-[#1A237E] text-white rounded-br-md shadow-md"
+            ? "bg-[#F0F2F5] border border-[#c8d2de] text-[#1f2733]"
+            : "bg-[#11357a] text-white shadow-md"
         }`}
       >
-        {isBot && <div className="text-[9px] text-[#1A237E] font-bold uppercase tracking-widest mb-1">🤖 sentinel</div>}
+        {isBot && <div className="text-[9px] text-[#11357a] font-bold uppercase tracking-widest mb-1">Sentinel</div>}
         {children}
       </div>
     </div>
@@ -42,11 +42,11 @@ function ChatBubble({ from, children, animate }) {
 function TypingIndicator() {
   return (
     <div className="flex justify-start mb-4">
-      <div className="bg-[#F0F2F5] border border-[#DEE2E6] px-4 py-3 rounded-2xl rounded-bl-md">
+      <div className="bg-[#F0F2F5] border border-[#c8d2de] px-4 py-3 rounded-none">
         <div className="flex gap-1.5">
-          <span className="typing-dot w-2 h-2 rounded-full bg-[#1A237E]" style={{ animationDelay: "0s" }}></span>
-          <span className="typing-dot w-2 h-2 rounded-full bg-[#1A237E]" style={{ animationDelay: "0.2s" }}></span>
-          <span className="typing-dot w-2 h-2 rounded-full bg-[#1A237E]" style={{ animationDelay: "0.4s" }}></span>
+          <span className="typing-dot w-2 h-2 rounded-full bg-[#11357a]" style={{ animationDelay: "0s" }}></span>
+          <span className="typing-dot w-2 h-2 rounded-full bg-[#11357a]" style={{ animationDelay: "0.2s" }}></span>
+          <span className="typing-dot w-2 h-2 rounded-full bg-[#11357a]" style={{ animationDelay: "0.4s" }}></span>
         </div>
       </div>
     </div>
@@ -59,35 +59,35 @@ function GovFooter() {
       <div className="max-w-6xl mx-auto px-6 py-10 grid grid-cols-1 md:grid-cols-3 gap-8 text-sm">
         {/* Column 1: Regulatory */}
         <div>
-          <h3 className="text-[#1A237E] font-bold text-sm uppercase tracking-wider mb-3">Kerala Flood Rescue Portal</h3>
-          <ul className="space-y-2 text-[#5A6070]">
-            <li><span className="font-semibold text-[#1A1A2E]">Legal Compliance:</span> Operating under DM Act 2005, Sec 30, 34, & 38</li>
-            <li><span className="font-semibold text-[#1A1A2E]">Data Policy:</span> Aadhaar-based tracking for life-safety only</li>
-            <li><span className="font-semibold text-[#1A1A2E]">Incorruptibility:</span> Automated triage removes human bias from resource allocation</li>
+          <h3 className="text-[#11357a] font-bold text-sm uppercase tracking-wider mb-3">Kerala Flood Rescue Portal</h3>
+          <ul className="space-y-2 text-[#54606e]">
+            <li><span className="font-semibold text-[#1f2733]">Legal Compliance:</span> Operating under DM Act 2005, Sec 30, 34, & 38</li>
+            <li><span className="font-semibold text-[#1f2733]">Data Policy:</span> Aadhaar-based tracking for life-safety only</li>
+            <li><span className="font-semibold text-[#1f2733]">Incorruptibility:</span> Automated triage removes human bias from resource allocation</li>
           </ul>
         </div>
         {/* Column 2: Resources */}
         <div>
-          <h3 className="text-[#1A237E] font-bold text-sm uppercase tracking-wider mb-3">Resources & Links</h3>
+          <h3 className="text-[#11357a] font-bold text-sm uppercase tracking-wider mb-3">Resources & Links</h3>
           <ul className="space-y-2">
-            <li><a href="https://sdma.kerala.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#1A237E] hover:underline">KSDMA Official Portal</a></li>
-            <li><a href="https://sachet.ndma.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#1A237E] hover:underline">NDMA Sachet Alerts</a></li>
-            <li><a href="https://www.kseb.in/" target="_blank" rel="noopener noreferrer" className="text-[#1A237E] hover:underline">KSEB Safety Manual</a></li>
-            <li><a href="https://ffs.india-water.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#1A237E] hover:underline">CWC Flood Forecasting</a></li>
+            <li><a href="https://sdma.kerala.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#11357a] hover:underline">KSDMA Official Portal</a></li>
+            <li><a href="https://sachet.ndma.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#11357a] hover:underline">NDMA Sachet Alerts</a></li>
+            <li><a href="https://www.kseb.in/" target="_blank" rel="noopener noreferrer" className="text-[#11357a] hover:underline">KSEB Safety Manual</a></li>
+            <li><a href="https://ffs.india-water.gov.in/" target="_blank" rel="noopener noreferrer" className="text-[#11357a] hover:underline">CWC Flood Forecasting</a></li>
           </ul>
         </div>
         {/* Column 3: Contact */}
         <div>
-          <h3 className="text-[#1A237E] font-bold text-sm uppercase tracking-wider mb-3">Contact & Help</h3>
-          <ul className="space-y-2 text-[#5A6070]">
-            <li><span className="font-semibold text-[#1A1A2E]">State EOC:</span> 1070 &nbsp;|&nbsp; <span className="font-semibold text-[#1A1A2E]">District EOC:</span> 1077</li>
-            <li><span className="font-semibold text-[#1A1A2E]">Police:</span> 100 &nbsp;|&nbsp; <span className="font-semibold text-[#1A1A2E]">Fire & Rescue:</span> 101</li>
-            <li><span className="font-semibold text-[#1A1A2E]">System Admin:</span> <a href="mailto:dev.grace@sentinel.in" className="text-[#1A237E]">dev.grace@sentinel.in</a></li>
+          <h3 className="text-[#11357a] font-bold text-sm uppercase tracking-wider mb-3">Contact & Help</h3>
+          <ul className="space-y-2 text-[#54606e]">
+            <li><span className="font-semibold text-[#1f2733]">State EOC:</span> 1070 &nbsp;|&nbsp; <span className="font-semibold text-[#1f2733]">District EOC:</span> 1077</li>
+            <li><span className="font-semibold text-[#1f2733]">Police:</span> 100 &nbsp;|&nbsp; <span className="font-semibold text-[#1f2733]">Fire & Rescue:</span> 101</li>
+            <li><span className="font-semibold text-[#1f2733]">System Admin:</span> <a href="mailto:dev.grace@sentinel.in" className="text-[#11357a]">dev.grace@sentinel.in</a></li>
           </ul>
         </div>
       </div>
-      <div className="border-t border-[#DEE2E6] text-center py-3 text-[11px] text-[#8C919A]">
-        © 2025 Kerala Flood Rescue Portal — Kerala State Disaster Management Authority &nbsp;|&nbsp; DM Act 2005 Compliant
+      <div className="border-t border-[#c8d2de] text-center py-3 text-[11px] text-[#7a8694]">
+        © 2025 Kerala Flood Rescue Portal, Kerala State Disaster Management Authority &nbsp;|&nbsp; DM Act 2005 Compliant
       </div>
     </footer>
   );
@@ -164,7 +164,7 @@ export default function SosPage() {
 
   // ── Initial message ──────────────────────────────────────────────────────
   useEffect(() => {
-    addBot("🚨 Emergency SOS — Kerala Flood Rescue Portal\n\nI'll guide you through the rescue request process. Your location will be auto-detected.\n\nQ1: How many victims require rescue?", 300);
+    addBot("Emergency SOS: Kerala Flood Rescue Portal\n\nI'll guide you through the rescue request process. Your location will be auto-detected.\n\nQ1: How many victims require rescue?", 300);
     // Auto-detect GPS
     if ("geolocation" in navigator) {
       navigator.geolocation.getCurrentPosition(
@@ -230,7 +230,7 @@ export default function SosPage() {
   };
 
   const handleComments = (skip = false) => {
-    const text = skip ? "—" : comments;
+    const text = skip ? "(no comment)" : comments;
     addUser(text);
     setPhase(PHASE.VICTIM_LOOP);
     setCurrentVictimIdx(0);
@@ -275,7 +275,7 @@ export default function SosPage() {
 
     const updated = [...victimDetails, detail];
     setVictimDetails(updated);
-    addUser(`✅ Victim #${currentVictimIdx + 1}: ${vName} (${vCategory}) — ${vMedical ? `Medical: ${vSeverity}` : "No medical need"}`);
+    addUser(`Victim #${currentVictimIdx + 1}: ${vName} (${vCategory}): ${vMedical ? `Medical ${vSeverity}` : "No medical need"}`);
 
     // Reset form
     setVName("");
@@ -312,7 +312,7 @@ export default function SosPage() {
     };
     const updated = [...simplifiedVictims, sv];
     setSimplifiedVictims(updated);
-    addUser(`Victim #${fullDetailCount + currentVictimIdx + 1}: ${svCategory} — ${svMedical ? svSeverity : "No medical"}`);
+    addUser(`Victim #${fullDetailCount + currentVictimIdx + 1}: ${svCategory}: ${svMedical ? svSeverity : "No medical"}`);
 
     setSvCategory("Male");
     setSvMedical(false);
@@ -332,7 +332,7 @@ export default function SosPage() {
   // ── Submit SOS ────────────────────────────────────────────────────────────
   const submitSOS = async (details, simplified) => {
     setPhase(PHASE.SUBMITTING);
-    addBot("🔄 Submitting your SOS to Kerala Flood Rescue Portal dispatchers...");
+    addBot("Submitting your SOS to Kerala Flood Rescue Portal dispatchers...");
 
     const payload = {
       victim_count: parseInt(victimCount),
@@ -352,9 +352,9 @@ export default function SosPage() {
 
     if (res.error) {
       if (res.data?.detail?.status === "FRAUD_ALERT") {
-        addBot(`🚫 FRAUD ALERT: ${res.data.detail.message}`);
+        addBot(`FRAUD ALERT: ${res.data.detail.message}`);
       } else {
-        addBot(`❌ Error: ${JSON.stringify(res.data?.detail || res.message || "Submission failed")}`);
+        addBot(`Error: ${JSON.stringify(res.data?.detail || res.message || "Submission failed")}`);
       }
       setPhase(PHASE.VICTIM_COUNT);
     } else {
@@ -369,26 +369,27 @@ export default function SosPage() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="min-h-screen bg-[#F8F9FA] text-[#1A1A2E] flex flex-col">
+    <div className="min-h-screen bg-[var(--bg-light)] text-[#1f2733] flex flex-col">
+      <div className="gov-tricolor" />
       {/* Header */}
-      <header className="bg-white border-b border-[#DEE2E6] py-3 px-6 sticky top-0 z-50 shadow-[0_2px_8px_rgba(0,0,0,0.06)]">
+      <header className="bg-white border-b-2 border-[#11357a] py-3 px-6 sticky top-0 z-50">
         <div className="max-w-6xl mx-auto flex items-center gap-4">
           {/* Left logos */}
-          <img src="/emblem-india.png" alt="National Emblem" className="h-12 w-auto object-contain" />
-          <img src="/azadi-logo.png" alt="Azadi Ka Amrit Mahotsav" className="h-16 w-auto object-contain hidden sm:block" />
-          <div className="border-l border-[#DEE2E6] pl-4 ml-1">
-            <h1 className="text-lg font-bold tracking-wide text-[#1A237E]">KERALA FLOOD RESCUE PORTAL</h1>
-            <div className="text-[9px] text-[#5A6070] tracking-[0.2em] mt-0.5">
-              EMERGENCY TRIAGE CHATBOT &nbsp;•&nbsp; Government of Kerala &nbsp;•&nbsp; കേരള സർക്കാർ
+          <img src="/emblem-india.png" alt="National Emblem of India" className="h-12 w-auto object-contain" />
+          <img src="/azadi-logo.png" alt="Azadi Ka Amrit Mahotsav" className="h-14 w-auto object-contain hidden sm:block" />
+          <div className="border-l border-[#c8d2de] pl-4 ml-1">
+            <h1 className="text-lg font-bold tracking-wide text-[#11357a]">KERALA FLOOD RESCUE PORTAL</h1>
+            <div className="text-[9px] text-[#54606e] tracking-[0.15em] mt-0.5">
+              EMERGENCY TRIAGE CHATBOT &nbsp;&middot;&nbsp; Government of Kerala &nbsp;&middot;&nbsp; കേരള സർക്കാർ
             </div>
           </div>
           <div className="ml-auto flex items-center gap-4">
-            <img src="/ksdma-logo.png" alt="KSDMA" className="h-32 w-auto object-contain hidden md:block" />
+            <img src="/ksdma-logo.png" alt="KSDMA" className="h-14 w-auto object-contain hidden md:block" />
             <div className="text-right hidden sm:block">
-              <div className="text-xs font-mono text-[#1A237E] font-bold">{clock.toLocaleTimeString()}</div>
-              <div className="text-[9px] text-[#8C919A]">{clock.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}</div>
+              <div className="text-xs font-mono text-[#11357a] font-bold">{clock.toLocaleTimeString()}</div>
+              <div className="text-[9px] text-[#7a8694]">{clock.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}</div>
             </div>
-            <a href="/admin" className="text-[10px] text-[#5A6070] hover:text-[#1A237E] uppercase tracking-widest transition-colors font-semibold border border-[#DEE2E6] px-3 py-1.5 rounded-lg hover:border-[#1A237E]/40">
+            <a href="/admin" className="text-[10px] text-[#54606e] hover:text-[#11357a] uppercase tracking-widest transition-colors font-semibold border border-[#c8d2de] px-3 py-1.5 rounded-none hover:border-[#11357a]/40">
               Admin →
             </a>
           </div>
@@ -425,20 +426,20 @@ export default function SosPage() {
         {phase === PHASE.LOCATION && (
           <div className="sos-input-area flex-col gap-3">
             <div className="coord-display">
-              <div className="text-[10px] text-[#5A6070] uppercase tracking-widest mb-2">GPS Coordinates (for manual verification)</div>
+              <div className="text-[10px] text-[#54606e] uppercase tracking-widest mb-2">GPS Coordinates (for manual verification)</div>
               <div className="grid grid-cols-2 gap-3">
                 <label className="space-y-1">
-                  <span className="text-[10px] text-[#8C919A]">Latitude</span>
+                  <span className="text-[10px] text-[#7a8694]">Latitude</span>
                   <input value={lat} onChange={(e) => setLat(e.target.value)} className="sos-input text-center font-mono text-lg" />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[10px] text-[#8C919A]">Longitude</span>
+                  <span className="text-[10px] text-[#7a8694]">Longitude</span>
                   <input value={lon} onChange={(e) => setLon(e.target.value)} className="sos-input text-center font-mono text-lg" />
                 </label>
               </div>
             </div>
             <button onClick={handleLocationConfirm} className="sos-btn w-full">
-              ✅ Confirm Location
+              Confirm Location
             </button>
           </div>
         )}
@@ -450,7 +451,7 @@ export default function SosPage() {
               <button
                 key={level}
                 onClick={() => handleFloodLevel(level)}
-                className={`w-full text-left px-4 py-3 rounded-xl border text-sm font-medium transition-all ${
+                className={`w-full text-left px-4 py-3 rounded-none border text-sm font-medium transition-all ${
                   level === 1
                     ? "border-[#2E7D32]/40 hover:bg-[#2E7D32]/8 text-[#2E7D32]"
                     : level === 2
@@ -459,7 +460,7 @@ export default function SosPage() {
                     ? "border-[#D32F2F]/40 hover:bg-[#D32F2F]/8 text-[#D32F2F]"
                     : level === 4
                     ? "border-[#4A148C]/40 hover:bg-[#4A148C]/8 text-[#4A148C]"
-                    : "border-[#1A237E]/40 hover:bg-[#1A237E]/8 text-[#1A237E]"
+                    : "border-[#11357a]/40 hover:bg-[#11357a]/8 text-[#11357a]"
                 }`}
               >
                 {FLOOD_LABELS[level]}
@@ -474,10 +475,10 @@ export default function SosPage() {
             {HAZARDS_OPTIONS.map((h) => (
               <label
                 key={h}
-                className={`flex items-center gap-3 px-4 py-3 rounded-xl border cursor-pointer transition-all ${
+                className={`flex items-center gap-3 px-4 py-3 rounded-none border cursor-pointer transition-all ${
                   hazards.includes(h)
-                    ? "border-[#1A237E]/50 bg-[#1A237E]/5"
-                    : "border-[#DEE2E6] hover:border-[#1A237E]/30"
+                    ? "border-[#11357a]/50 bg-[#11357a]/5"
+                    : "border-[#c8d2de] hover:border-[#11357a]/30"
                 }`}
               >
                 <input
@@ -494,9 +495,9 @@ export default function SosPage() {
                       );
                     }
                   }}
-                  className="rounded border-[#DEE2E6] text-[#1A237E] focus:ring-[#1A237E]"
+                  className="rounded border-[#c8d2de] text-[#11357a] focus:ring-[#11357a]"
                 />
-                <span className="text-sm text-[#1A1A2E]">{h}</span>
+                <span className="text-sm text-[#1f2733]">{h}</span>
               </label>
             ))}
             <button onClick={handleHazards} className="sos-btn w-full mt-2">
@@ -529,7 +530,7 @@ export default function SosPage() {
         {/* ── Phase 5: Full Victim Details Loop ──────────────────────────── */}
         {phase === PHASE.VICTIM_LOOP && (
           <div className="sos-input-area flex-col gap-3">
-            <div className="text-[10px] text-[#1A237E] font-bold uppercase tracking-widest">
+            <div className="text-[10px] text-[#11357a] font-bold uppercase tracking-widest">
               Victim #{currentVictimIdx + 1} of {fullDetailCount}
             </div>
             <input value={vName} onChange={(e) => setVName(e.target.value)} placeholder="Victim Name" className="sos-input" />
@@ -558,10 +559,10 @@ export default function SosPage() {
                 <button
                   key={c}
                   onClick={() => setVCategory(c)}
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-all ${
+                  className={`px-3 py-2 rounded-none text-xs font-semibold border transition-all ${
                     vCategory === c
-                      ? "bg-[#1A237E]/10 border-[#1A237E]/50 text-[#1A237E]"
-                      : "border-[#DEE2E6] text-[#8C919A] hover:border-[#1A237E]/30"
+                      ? "bg-[#11357a]/10 border-[#11357a]/50 text-[#11357a]"
+                      : "border-[#c8d2de] text-[#7a8694] hover:border-[#11357a]/30"
                   }`}
                 >
                   {c}
@@ -569,32 +570,32 @@ export default function SosPage() {
               ))}
             </div>
             <div className="flex gap-4">
-              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#5A6070] uppercase">
+              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#54606e] uppercase">
                 <input
                   type="checkbox"
                   checked={vLgbtq}
                   onChange={(e) => setVLgbtq(e.target.checked)}
-                  className="rounded border-[#DEE2E6] text-[#7B1FA2] focus:ring-[#7B1FA2]"
+                  className="rounded border-[#c8d2de] text-[#7B1FA2] focus:ring-[#7B1FA2]"
                 />
                 LGBTQIA+ Shelter
               </label>
-              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#5A6070] uppercase">
+              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#54606e] uppercase">
                 <input
                   type="checkbox"
                   checked={vDisability}
                   onChange={(e) => setVDisability(e.target.checked)}
-                  className="rounded border-[#DEE2E6] text-[#F57F17] focus:ring-[#F57F17]"
+                  className="rounded border-[#c8d2de] text-[#F57F17] focus:ring-[#F57F17]"
                 />
                 Disability Access
               </label>
             </div>
             <div className="flex items-center gap-4">
-              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#5A6070] uppercase">
+              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#54606e] uppercase">
                 <input
                   type="checkbox"
                   checked={vMedical}
                   onChange={(e) => setVMedical(e.target.checked)}
-                  className="rounded border-[#DEE2E6] text-[#D32F2F] focus:ring-[#D32F2F]"
+                  className="rounded border-[#c8d2de] text-[#D32F2F] focus:ring-[#D32F2F]"
                 />
                 Medical Need
               </label>
@@ -616,7 +617,7 @@ export default function SosPage() {
               disabled={!vName || !vPhone || !vAadhaar}
               className="sos-btn w-full disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              ✅ Submit Victim #{currentVictimIdx + 1}
+              Submit Victim #{currentVictimIdx + 1}
             </button>
           </div>
         )}
@@ -625,17 +626,17 @@ export default function SosPage() {
         {phase === PHASE.SIMPLIFIED_LOOP && (
           <div className="sos-input-area flex-col gap-3">
             <div className="text-[10px] text-[#F57F17] font-bold uppercase tracking-widest">
-              Simplified — Victim #{fullDetailCount + currentVictimIdx + 1} of {victimCount}
+              Simplified: Victim #{fullDetailCount + currentVictimIdx + 1} of {victimCount}
             </div>
             <div className="grid grid-cols-3 gap-2">
               {["Male", "Female", "Child"].map((c) => (
                 <button
                   key={c}
                   onClick={() => setSvCategory(c)}
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-all ${
+                  className={`px-3 py-2 rounded-none text-xs font-semibold border transition-all ${
                     svCategory === c
-                      ? "bg-[#1A237E]/10 border-[#1A237E]/50 text-[#1A237E]"
-                      : "border-[#DEE2E6] text-[#8C919A] hover:border-[#1A237E]/30"
+                      ? "bg-[#11357a]/10 border-[#11357a]/50 text-[#11357a]"
+                      : "border-[#c8d2de] text-[#7a8694] hover:border-[#11357a]/30"
                   }`}
                 >
                   {c}
@@ -643,12 +644,12 @@ export default function SosPage() {
               ))}
             </div>
             <div className="flex items-center gap-4">
-              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#5A6070] uppercase">
+              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#54606e] uppercase">
                 <input
                   type="checkbox"
                   checked={svMedical}
                   onChange={(e) => setSvMedical(e.target.checked)}
-                  className="rounded border-[#DEE2E6] text-[#D32F2F] focus:ring-[#D32F2F]"
+                  className="rounded border-[#c8d2de] text-[#D32F2F] focus:ring-[#D32F2F]"
                 />
                 Medical Need
               </label>
@@ -666,7 +667,7 @@ export default function SosPage() {
               )}
             </div>
             <button onClick={handleSimplifiedSubmit} className="sos-btn w-full">
-              ✅ Submit
+              Submit
             </button>
           </div>
         )}
@@ -679,31 +680,31 @@ export default function SosPage() {
           <div className="space-y-4">
             <ChatBubble from="bot">
               <div className="space-y-3">
-                <div className="text-[#006241] font-bold text-sm">✅ SOS Received — Incident #{sosResult.incident_id}</div>
-                <div className="text-xs text-[#5A6070]">
-                  Priority: <span className={`font-bold ${sosResult.priority === "ULTRA_PRIORITY" ? "text-[#D32F2F]" : "text-[#1A237E]"}`}>{sosResult.priority}</span>
-                  {" • "}Score: <span className="text-[#1A1A2E] font-bold">{sosResult.priority_score}</span>
+                <div className="text-[#006241] font-bold text-sm">SOS Received: Incident #{sosResult.incident_id}</div>
+                <div className="text-xs text-[#54606e]">
+                  Priority: <span className={`font-bold ${sosResult.priority === "ULTRA_PRIORITY" ? "text-[#D32F2F]" : "text-[#11357a]"}`}>{sosResult.priority}</span>
+                  {" • "}Score: <span className="text-[#1f2733] font-bold">{sosResult.priority_score}</span>
                   {" • "}{sosResult.total_victims} victims
                 </div>
-                <div className="text-xs text-[#5A6070]">{sosResult.flood_level_label}</div>
+                <div className="text-xs text-[#54606e]">{sosResult.flood_level_label}</div>
               </div>
             </ChatBubble>
 
             {/* Coordinate display box — high contrast for radio readout */}
             <div className="coord-readout">
               <div className="text-[10px] uppercase tracking-widest text-[#E65100] font-bold mb-2">
-                📻 GPS Coordinates — Read Over Radio
+                GPS Coordinates - Read Over Radio
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <div className="text-[10px] text-[#8C919A] uppercase">Latitude</div>
-                  <div className="text-xl font-mono font-bold text-[#1A1A2E] tracking-wider">
+                  <div className="text-[10px] text-[#7a8694] uppercase">Latitude</div>
+                  <div className="text-xl font-mono font-bold text-[#1f2733] tracking-wider">
                     {sosResult.coordinates.lat}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-[#8C919A] uppercase">Longitude</div>
-                  <div className="text-xl font-mono font-bold text-[#1A1A2E] tracking-wider">
+                  <div className="text-[10px] text-[#7a8694] uppercase">Longitude</div>
+                  <div className="text-xl font-mono font-bold text-[#1f2733] tracking-wider">
                     {sosResult.coordinates.lon}
                   </div>
                 </div>
@@ -712,22 +713,22 @@ export default function SosPage() {
 
             {/* Per-victim allotments */}
             {sosResult.victim_allotments && sosResult.victim_allotments.length > 0 && (
-              <div className="bg-white border border-[#DEE2E6] rounded-xl p-4 space-y-3 shadow-sm">
-                <div className="text-[10px] uppercase tracking-widest text-[#1A237E] font-bold">
+              <div className="bg-white border border-[#c8d2de] rounded-none p-4 space-y-3 shadow-sm">
+                <div className="text-[10px] uppercase tracking-widest text-[#11357a] font-bold">
                   Victim Allotments
                 </div>
                 {sosResult.victim_allotments.map((va, i) => (
-                  <div key={i} className="flex justify-between items-center p-3 bg-[#F8F9FA] rounded-lg border border-[#DEE2E6]">
+                  <div key={i} className="flex justify-between items-center p-3 bg-[#F8F9FA] rounded-none border border-[#c8d2de]">
                     <div>
-                      <div className="text-sm font-semibold text-[#1A1A2E]">{va.name}</div>
-                      <div className="text-[10px] text-[#8C919A] font-mono">{va.aadhaar_masked}</div>
+                      <div className="text-sm font-semibold text-[#1f2733]">{va.name}</div>
+                      <div className="text-[10px] text-[#7a8694] font-mono">{va.aadhaar_masked}</div>
                     </div>
                     <div className="text-right">
                       <div className="text-xs text-[#006241] font-bold">
-                        {va.destination_type === "Hospital" ? "🏥" : "⛺"} {va.destination}
+                        {va.destination_type}: {va.destination}
                       </div>
                       {va.eta_minutes && (
-                        <div className="text-[10px] text-[#5A6070]">
+                        <div className="text-[10px] text-[#54606e]">
                           ETA: {va.eta_minutes} min | {va.distance_km} km
                         </div>
                       )}

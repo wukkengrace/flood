@@ -1,5 +1,5 @@
 /**
- * api.js — Shared API utility for Sentinel-AI v2.0
+ * api.js - Shared API utility for Sentinel-AI v2.0
  * Used by both /sos and /admin pages.
  */
 
@@ -30,7 +30,7 @@ export async function apiFetch(path, opts = {}) {
  * Mask Aadhaar for display: XXXX-XXXX-1234
  */
 export function maskAadhaar(aadhaar) {
-  if (!aadhaar) return "—";
+  if (!aadhaar) return "-";
   const digits = aadhaar.replace(/\D/g, "");
   if (digits.length !== 12) return aadhaar;
   return `XXXX-XXXX-${digits.slice(-4)}`;
@@ -41,11 +41,11 @@ export function maskAadhaar(aadhaar) {
  */
 export const FLOOD_LABELS = {
   0: "No Flood",
-  1: "Level 1: Ankle — Water is low; watch for hidden drains",
-  2: "Level 2: Waist — Deep/strong water; dangerous to move",
-  3: "Level 3: Overhead — Ground floor submerged; roof/upper floor",
-  4: "Level 4: Total Isolation — Completely cut off; needs helicopter airlift",
-  5: "Level 5: Bridge/Road Collapse — Infrastructure destroyed; Army rescue needed",
+  1: "Level 1: Ankle - Water is low; watch for hidden drains",
+  2: "Level 2: Waist - Deep/strong water; dangerous to move",
+  3: "Level 3: Overhead - Ground floor submerged; roof/upper floor",
+  4: "Level 4: Total Isolation - Completely cut off; needs helicopter airlift",
+  5: "Level 5: Bridge/Road Collapse - Infrastructure destroyed; Army rescue needed",
 };
 
 export const SEVERITY_COLOR = {
@@ -54,6 +54,17 @@ export const SEVERITY_COLOR = {
   Medium: "text-[#F57F17] border-[#F57F17]/40 bg-[#F57F17]/8",
   Low: "text-[#2E7D32] border-[#2E7D32]/40 bg-[#2E7D32]/8",
 };
+
+// Official IMD / KSDMA colour-coded warning bands (mirrors backend
+// priority_engine.IMD_ALERT_LEVELS). Badge = Tailwind classes, Hex = map markers.
+export const ALERT_COLOR = {
+  Red: "text-[#D32F2F] border-[#D32F2F]/40 bg-[#D32F2F]/8 font-bold",
+  Orange: "text-[#E65100] border-[#E65100]/40 bg-[#E65100]/8 font-bold",
+  Yellow: "text-[#B7791F] border-[#F9A825]/50 bg-[#F9A825]/15",
+  Green: "text-[#2E7D32] border-[#2E7D32]/40 bg-[#2E7D32]/8",
+};
+export const ALERT_HEX = { Red: "#D32F2F", Orange: "#E65100", Yellow: "#F9A825", Green: "#2E7D32" };
+export const ALERT_META = { Red: "Warning", Orange: "Alert", Yellow: "Watch", Green: "No Warning" };
 
 export const DECISION_COLOR = {
   APPROVED: "text-[#006241] border-[#006241]/40 bg-[#006241]/8",

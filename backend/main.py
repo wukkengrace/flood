@@ -38,6 +38,7 @@ from database import get_connection, init_db
 from haversine import rank_resources, nearest_agency
 from agents import run_crew_and_dispatch, simulate_vip_bribe, start_reaper, compute_allocation_plan
 from priority_engine import engine as priority_engine
+import env_alerts
 
 # ── Configuration (env-driven) ────────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
@@ -380,7 +381,17 @@ def get_incidents(status: Optional[str] = None, priority: Optional[str] = None):
     else:
         rows = conn.execute("SELECT * FROM incidents ORDER BY timestamp DESC").fetchall()
     conn.close()
-    return _rows_to_list(rows)
+    incidents = _rows_to_list(rows)
+    # Tag each with the official IMD/KSDMA colour band (Green/Yellow/Orange/Red)
+    # derived from the priority score — the vocabulary responders triage in.
+    for inc in incidents:
+        # Step 3: fold the incident's district environmental warning into the
+        # score, and expose the board entry for transparency.
+        env = env_alerts.env_alert_for(inc.get("lat"), inc.get("lon"))
+        inc["env_hazard"] = env["hazard"]
+        inc["env_alert"] = env
+        inc["alert_level"] = priority_engine.alert_for_incident(inc)
+    return incidents
 
 
 @app.get("/api/audit")
@@ -531,16 +542,30 @@ def get_allocation_plan():
     out = []
     for p in plan:
         u, inc = p["unit"], p["incident"]
+        # Step 3: advisory environmental nudge from the district's KSDMA board.
+        inc["env_hazard"] = env_alerts.env_hazard_for(inc.get("lat"), inc.get("lon"))
         out.append({
             "unit_id": u["id"], "unit_name": u["name"], "unit_type": u["unit_type"],
             "incident_id": inc["id"], "severity": inc.get("severity"),
             "emergency_type": inc.get("emergency_type"), "flood_level": inc.get("flood_level"),
             "total_victims": inc.get("total_victims"),
             "priority_score": priority_engine.score_incident(inc)[0],
+            "alert_level": priority_engine.alert_for_incident(inc)["color"],
             "eta_minutes": round(p["eta"], 1), "cost": p["cost"],
         })
     out.sort(key=lambda r: r["cost"])
     return {"count": len(out), "assignments": out}
+
+
+@app.get("/api/env-alerts")
+def get_env_alerts():
+    """
+    District-level environmental warning board (rainfall / dam level / flood),
+    modelled from KSDMA's public early-warning categories. Each district's worst
+    colour drives an advisory hazard nudge applied to incidents located there.
+    Modelled snapshot — see env_alerts.py provenance; not a live KSDMA feed.
+    """
+    return env_alerts.current_board()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -576,6 +601,8 @@ def create_incident(data: IncidentIn, background_tasks: BackgroundTasks):
     incident_dict = data.model_dump()
     incident_dict["total_victims"] = total_victims
     incident_dict["priority"]      = priority
+    # Step 3: advisory environmental nudge from the district's KSDMA alert board.
+    incident_dict["env_hazard"]    = env_alerts.env_hazard_for(data.lat, data.lon)
     score, raw_score = priority_engine.score_incident(incident_dict)
 
     # ── Insert Incident ───────────────────────────────────────────────────
@@ -709,6 +736,8 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
         }
         for v in all_victims
     ]
+    # Step 3: advisory environmental nudge from the district's KSDMA alert board.
+    incident_dict["env_hazard"] = env_alerts.env_hazard_for(data.lat, data.lon)
     score, raw_score = priority_engine.score_incident(incident_dict)
 
     # ── Insert Incident ───────────────────────────────────────────────────

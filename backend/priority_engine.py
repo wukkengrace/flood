@@ -62,6 +62,43 @@ EMERGENCY_HAZARD = {"fire": 1.0, "electrical": 0.9, "electricity": 0.9,
 FLOOD_HAZARD = {0: 0.0, 1: 0.3, 2: 0.55, 3: 0.75, 4: 0.9, 5: 1.0}
 
 
+# ── Official IMD / KSDMA colour-coded warning taxonomy ───────────────────────
+# Kerala SDMA and the IMD communicate severity in four colours. We adopt the
+# same vocabulary so this engine's output reads the way responders already
+# triage (sdma.kerala.gov.in → Early Warning Systems). This is a *presentation*
+# band derived from the computed score/tier — it does not change the scoring
+# arithmetic, only labels it. Ordered low → high.
+IMD_ALERT_LEVELS = {
+    "Green":  {"label": "No Warning", "action": "No action - routine monitoring"},
+    "Yellow": {"label": "Watch",      "action": "Be aware - stay updated"},
+    "Orange": {"label": "Alert",      "action": "Be prepared - ready to respond"},
+    "Red":    {"label": "Warning",    "action": "Take action - immediate response"},
+}
+
+# Direct map for the stored incident `severity` string (DB CHECK values) onto the
+# official colours, for surfaces that have a severity but no computed score.
+SEVERITY_TO_ALERT = {
+    "critical": "Red", "high": "Orange", "medium": "Yellow", "low": "Green",
+}
+
+# Environmental hazard contribution per KSDMA/IMD colour band (Step 3). When a
+# district is under a rainfall/dam-level/flood warning, incidents there get an
+# ADVISORY nudge: this value enters the probabilistic-OR hazard term (weighted
+# w_hazard=20), so it escalates danger toward 1.0 but can never outrank victim
+# acuity/magnitude or change the ULTRA tier. Daily PDF snapshots are a nudge,
+# not a gate. Tunable.
+ENV_ALERT_HAZARD = {"Green": 0.0, "Yellow": 0.25, "Orange": 0.5, "Red": 0.7}
+
+# KSDMA's nine public hazard-warning categories (sdma.kerala.gov.in). Kept here as
+# the canonical reference vocabulary; the environmental ones (rainfall/dam_level
+# /high_wave/…) are consumed by the Step-3 severity-multiplier pipeline, NOT by
+# the per-incident scorer below — listed so both layers share one spelling.
+KSDMA_HAZARD_CATEGORIES = (
+    "rainfall", "high_wave", "flood", "dam_level", "fisherman_warning",
+    "lightning", "strong_wind", "temperature", "ultra_violet",
+)
+
+
 @dataclass(frozen=True)
 class Victim:
     needs_medical: bool
@@ -94,6 +131,12 @@ class PriorityConfig:
     near_m: float = 100.0
     far_m: float = 5000.0
     consensus_weight: float = 0.20
+    # IMD/KSDMA colour-band cutoffs on the capped 0–cap score scale.
+    # score ≥ red → Red, ≥ orange → Orange, ≥ yellow → Yellow, else Green.
+    # ULTRA tier is always Red regardless of score.
+    alert_red: float = 80.0
+    alert_orange: float = 55.0
+    alert_yellow: float = 30.0
 
 
 @dataclass
@@ -120,21 +163,47 @@ class PriorityOverrideSystem:
         self.consensus_weight = self.cfg.consensus_weight
 
     # ── Hazard (probabilistic OR) ─────────────────────────────────────────────
-    def hazard(self, emergency_type: str, flood_level: int, extra=()) -> float:
-        """Compounding hazards escalate danger but saturate at 1.0."""
+    def hazard(self, emergency_type: str, flood_level: int, extra=(),
+               env_hazard: float = 0.0) -> float:
+        """
+        Compounding hazards escalate danger but saturate at 1.0.
+
+        env_hazard (0..1) is the surrounding-environment danger from the district's
+        current rainfall/dam-level/flood warning (Step 3). It joins the OR like any
+        other hazard, so a flood call in a Red-alert district reads more urgent than
+        the same call in a calm one, without changing the victim-acuity core.
+        """
         present = [EMERGENCY_HAZARD.get(str(emergency_type).lower(), 0.3),
                    FLOOD_HAZARD.get(int(flood_level or 0), 0.0)]
         present += [EMERGENCY_HAZARD.get(str(h).lower(), 0.3) for h in extra]
+        present.append(max(0.0, min(1.0, float(env_hazard or 0.0))))
         prod = math.prod(1.0 - max(0.0, min(1.0, h)) for h in present)
         return round(1.0 - prod, 4)
 
+    # ── Official IMD/KSDMA colour band (derived, not a separate scorer) ───────
+    def alert_color(self, tier: Tier, score: float) -> str:
+        """Map (tier, capped score) → IMD/KSDMA colour. ULTRA is always Red."""
+        if tier == Tier.ULTRA or score >= self.cfg.alert_red:
+            return "Red"
+        if score >= self.cfg.alert_orange:
+            return "Orange"
+        if score >= self.cfg.alert_yellow:
+            return "Yellow"
+        return "Green"
+
+    def alert_level(self, result: PriorityResult) -> dict:
+        """Full colour band for a result: {color, label, action}."""
+        color = self.alert_color(result.tier, result.score)
+        meta = IMD_ALERT_LEVELS[color]
+        return {"color": color, "label": meta["label"], "action": meta["action"]}
+
     # ── Core scorer ───────────────────────────────────────────────────────────
     def score_victims(self, victims, emergency_type: str, flood_level: int,
-                      extra=()) -> PriorityResult:
+                      extra=(), env_hazard: float = 0.0) -> PriorityResult:
         acuities = sorted((v.acuity() for v in victims), reverse=True) or [0.0]
         a_max = acuities[0]
         magnitude = a_max + self.cfg.alpha * sum(acuities[1:])
-        H = self.hazard(emergency_type, flood_level, extra)
+        H = self.hazard(emergency_type, flood_level, extra, env_hazard)
 
         raw = (self.cfg.w_acuity * a_max
                + self.cfg.w_magnitude * magnitude
@@ -145,7 +214,9 @@ class PriorityOverrideSystem:
             "acuity": round(a_max, 3),
             "magnitude": round(magnitude, 3),
             "hazard": round(H, 3),
+            "env_hazard": round(float(env_hazard or 0.0), 3),
             "n_victims": len(victims),
+            "alert_color": self.alert_color(tier, score),
         })
 
     def sort_key(self, r: PriorityResult):
@@ -204,6 +275,7 @@ class PriorityOverrideSystem:
             victims,
             incident.get("emergency_type", "other"),
             int(incident.get("flood_level") or 0),
+            env_hazard=float(incident.get("env_hazard") or 0.0),
         )
         # ULTRA can also be asserted by the stored priority flag or victim count,
         # even when aggregate reconstruction produced < threshold Victim objects.
@@ -221,6 +293,10 @@ class PriorityOverrideSystem:
         """Back-compat: returns (capped_score, raw_score)."""
         r = self.result_for_incident(incident)
         return r.score, r.raw
+
+    def alert_for_incident(self, incident: dict) -> dict:
+        """Official IMD/KSDMA colour band {color,label,action} for an incident."""
+        return self.alert_level(self.result_for_incident(incident))
 
     def incident_sort_key(self, incident: dict):
         """Tier-aware sort key for the dispatch priority queue (sort reverse=True)."""
@@ -379,3 +455,19 @@ if __name__ == "__main__":
             "severity": "Critical", "total_victims": 2}
     print(f"  ULTRA sort_key={e.incident_sort_key(ultra)}")
     print(f"  CRIT  sort_key={e.incident_sort_key(crit)}")
+
+    print("\n--- KSDMA/IMD colour band derived from score ---")
+    for name, inc in [
+        ("Flood L5, 1 critical", {"emergency_type": "Flood", "flood_level": 5,
+                                  "medical_cnt": 1, "severity": "Critical", "total_victims": 1}),
+        ("Flood L3, 1 high",     {"emergency_type": "Flood", "flood_level": 3,
+                                  "medical_cnt": 1, "severity": "High", "total_victims": 1}),
+        ("Flood L1, 1 medium",   {"emergency_type": "Flood", "flood_level": 1,
+                                  "medical_cnt": 1, "severity": "Medium", "total_victims": 1}),
+        ("1 stranded, no medical",{"emergency_type": "Other", "flood_level": 0,
+                                   "medical_cnt": 0, "total_victims": 1}),
+        ("ULTRA mass-casualty",  ultra),
+    ]:
+        a = e.alert_for_incident(inc)
+        s, _ = e.score_incident(inc)
+        print(f"  {name:24} score={s:6} -> {a['color']:6} ({a['label']}: {a['action']})")
