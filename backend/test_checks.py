@@ -1,46 +1,47 @@
-"""Verify CHECK constraints with FK OFF to isolate the checks."""
-from database import get_connection
+import os
+import sys
 
-conn = get_connection()
-conn.execute("PRAGMA foreign_keys=OFF")
+sys.path.insert(0, os.path.dirname(__file__))
 
-# Test 1: Deferred status in victims
-try:
-    conn.execute("SAVEPOINT t1")
+import pytest
+
+import database
+
+
+@pytest.fixture
+def temp_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "checks.db"))
+    database.init_db()
+    yield
+
+
+def test_deferred_status_is_allowed(temp_db):
+    conn = database.get_connection()
+    conn.execute("PRAGMA foreign_keys=OFF")
     conn.execute("INSERT INTO victims (incident_id, status) VALUES (-999, 'Deferred')")
-    conn.execute("ROLLBACK TO t1")
-    print("Deferred status: PASS")
-except Exception as e:
-    print(f"Deferred status: FAIL - {e}")
+    conn.commit()
+    row = conn.execute("SELECT status FROM victims WHERE incident_id=-999").fetchone()
+    conn.close()
+    assert row["status"] == "Deferred"
 
-# Test 2: New dispatch event types
-for evt in ['OVERRIDE_PAUSE', 'OVERRIDE_RESUME']:
-    try:
-        conn.execute("SAVEPOINT t2")
-        conn.execute(f"INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, '{evt}', 'test')")
-        conn.execute("ROLLBACK TO t2")
-        print(f"{evt}: PASS")
-    except Exception as e:
-        print(f"{evt}: FAIL - {e}")
 
-# Test 3: rescue_unit_name in INSERT
-try:
-    conn.execute("SAVEPOINT t3")
-    conn.execute("INSERT INTO rescue_unit_assignments (incident_id, unit_id, status, rescue_unit_name) VALUES (-999, -1, 'Dispatched', 'Test Unit')")
-    conn.execute("ROLLBACK TO t3")
-    print("rescue_unit_name INSERT: PASS")
-except Exception as e:
-    print(f"rescue_unit_name INSERT: FAIL - {e}")
+def test_override_event_types_are_allowed(temp_db):
+    conn = database.get_connection()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    for evt in ("OVERRIDE_PAUSE", "OVERRIDE_RESUME"):
+        conn.execute(
+            "INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, ?, 'test')",
+            (evt,),
+        )
+    conn.commit()
+    count = conn.execute("SELECT COUNT(*) FROM dispatch_events WHERE incident_id=-999").fetchone()[0]
+    conn.close()
+    assert count == 2
 
-# Test 4: Verify INVALID values are still REJECTED
-try:
-    conn.execute("SAVEPOINT t4")
-    conn.execute("INSERT INTO victims (incident_id, status) VALUES (-999, 'INVALID_STATUS')")
-    conn.execute("ROLLBACK TO t4")
-    print("INVALID status accepted: FAIL (should reject)")
-except Exception:
-    print("INVALID status rejected: PASS (CHECK working)")
 
-conn.execute("PRAGMA foreign_keys=ON")
-conn.close()
-print("\nAll CHECK constraints verified successfully.")
+def test_invalid_victim_status_is_rejected(temp_db):
+    conn = database.get_connection()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    with pytest.raises(Exception):
+        conn.execute("INSERT INTO victims (incident_id, status) VALUES (-999, 'INVALID_STATUS')")
+    conn.close()

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { Fragment, useState, useEffect, useRef, useCallback } from "react";
 import { apiFetch, maskAadhaar, SEVERITY_COLOR, DECISION_COLOR, FLOOD_LABELS, API,
          ALERT_COLOR, ALERT_HEX, ALERT_META } from "../api";
 
@@ -225,9 +225,13 @@ function ThoughtTrace({ incidentId, events, autoStart }) {
   }, [incidentId]);
 
   useEffect(() => {
-    if (autoStart && incidentId) startStream();
-    return () => { if (esRef.current) { esRef.current.close(); esRef.current = null; } };
-  }, [autoStart, incidentId]);
+    let timer = null;
+    if (autoStart && incidentId) timer = setTimeout(startStream, 0);
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (esRef.current) { esRef.current.close(); esRef.current = null; }
+    };
+  }, [autoStart, incidentId, startStream]);
 
   useEffect(() => {
     if (termRef.current) termRef.current.scrollTop = termRef.current.scrollHeight;
@@ -398,7 +402,7 @@ export default function AdminPage() {
 
   const [streamId, setStreamId] = useState("");
   const [online, setOnline] = useState(false);
-  const [autoStartStream, setAutoStartStream] = useState(false);
+  const [autoStartStream] = useState(false);
   const [clock, setClock] = useState(new Date());
 
   // Notification state
@@ -414,21 +418,25 @@ export default function AdminPage() {
     return () => clearInterval(iv);
   }, []);
 
-  const fetchEvents = async (id) => {
+  const fetchEvents = useCallback(async (id) => {
     if (!id) return;
     const { error, data } = await apiFetch(`/dispatch-events/${id}`);
     if (!error) setEvents(data);
-  };
+  }, []);
 
   useEffect(() => {
     if (tab === "trace" && streamId) {
-      fetchEvents(streamId);
-      const i = setInterval(() => fetchEvents(streamId), 3000);
-      return () => clearInterval(i);
+      const run = () => fetchEvents(streamId);
+      const t = setTimeout(run, 0);
+      const i = setInterval(run, 3000);
+      return () => {
+        clearTimeout(t);
+        clearInterval(i);
+      };
     }
-  }, [tab, streamId]);
+  }, [tab, streamId, fetchEvents]);
 
-  const refreshData = async () => {
+  const refreshData = useCallback(async () => {
     const h = await apiFetch("/health");
     if (!h.error) {
       setOnline(true);
@@ -445,7 +453,7 @@ export default function AdminPage() {
     } else {
       setOnline(false);
     }
-  };
+  }, []);
 
   // Poll for notifications
   useEffect(() => {
@@ -471,10 +479,13 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    refreshData();
+    const t = setTimeout(refreshData, 0);
     const iv = setInterval(refreshData, 5000);
-    return () => clearInterval(iv);
-  }, []);
+    return () => {
+      clearTimeout(t);
+      clearInterval(iv);
+    };
+  }, [refreshData]);
 
   const TABS = [
     { id: "map", label: "Live Map" },
@@ -657,8 +668,8 @@ export default function AdminPage() {
                 </thead>
                 <tbody className="divide-y divide-[#F0F2F5]">
                   {audit.map(log => (
-                    <>
-                      <tr key={log.id} className="hover:bg-[#F8F9FA] transition duration-150">
+                    <Fragment key={log.id}>
+                      <tr className="hover:bg-[#F8F9FA] transition duration-150">
                         <td className="p-3 font-mono text-[#11357a] font-bold cursor-pointer hover:underline" onClick={() => {setStreamId(log.incident_id); setTab("trace");}}>#{log.incident_id}</td>
                         <td className="p-3 text-[#54606e] font-mono text-[10px]">{maskAadhaar(log.aadhar_id)}</td>
                         <td className="p-3 font-semibold text-[#1A1A2E]">{log.agent}</td>
@@ -702,7 +713,7 @@ export default function AdminPage() {
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   ))}
                 </tbody>
               </table>

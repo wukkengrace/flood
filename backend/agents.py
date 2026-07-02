@@ -34,17 +34,19 @@ import os
 import json
 import sqlite3
 import datetime
-import math
 import asyncio
+import heapq
+import itertools
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 
 from crewai import Agent, Task, Crew, Process
 from crewai import LLM
 
-from database import get_connection, claim_beds
-from haversine import nearest_resource, rank_resources, terrain_eta
+from database import get_connection, claim_beds, claim_er_slots, release_capacity
+from haversine import haversine, nearest_resource, rank_resources, terrain_eta
 from priority_engine import engine as priority_engine, DM_ACT_CITATIONS
 from assignment import assign, assign_banded
 import env_alerts
@@ -55,6 +57,10 @@ ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
 # Available after reaching the incident. Configurable (mirrors admission) so the
 # fleet-saturation / override path can be exercised in tests.
 RESCUE_PICKUP_SECONDS = int(os.getenv("RESCUE_PICKUP_SECONDS", "2"))
+LIFECYCLE_WORKER_LIMIT = int(os.getenv("LIFECYCLE_WORKER_LIMIT", "16"))
+DEFERRED_RETRY_INTERVAL_SECONDS = int(os.getenv("DEFERRED_RETRY_INTERVAL_SECONDS", "60"))
+DISCHARGE_INTERVAL_SECONDS = int(os.getenv("DISCHARGE_INTERVAL_SECONDS", "300"))
+DISCHARGE_SIM_ENABLED = os.getenv("DISCHARGE_SIM_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # ── LLM parliament config (Ollama Cloud by default — no local GPU needed) ──────
 # OpenAI-compatible endpoint + API key. To run a local Ollama instead, set
@@ -81,6 +87,48 @@ LLM_CREW_ENABLED = os.getenv("LLM_CREW_ENABLED", "true").strip().lower() in ("1"
 # admission timer so a higher-priority override can preempt it.
 _ADMISSION_CANCEL_EVENTS: Dict[int, threading.Event] = {}
 _ADMISSION_LOCK = threading.Lock()  # guards _ADMISSION_CANCEL_EVENTS
+
+_DELAY_LOCK = threading.Condition()
+_DELAY_QUEUE = []
+_DELAY_SEQ = itertools.count()
+_DELAY_STARTED = False
+_LIFECYCLE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=LIFECYCLE_WORKER_LIMIT,
+    thread_name_prefix="sentinel-life",
+)
+
+
+def _delay_loop():
+    while True:
+        with _DELAY_LOCK:
+            while not _DELAY_QUEUE:
+                _DELAY_LOCK.wait()
+            due_at, _, func, args, kwargs = _DELAY_QUEUE[0]
+            wait_for = due_at - time.monotonic()
+            if wait_for > 0:
+                _DELAY_LOCK.wait(wait_for)
+                continue
+            heapq.heappop(_DELAY_QUEUE)
+        _LIFECYCLE_EXECUTOR.submit(func, *args, **kwargs)
+
+
+def _ensure_delay_scheduler():
+    global _DELAY_STARTED
+    with _DELAY_LOCK:
+        if _DELAY_STARTED:
+            return
+        threading.Thread(target=_delay_loop, daemon=True, name="sentinel-delay").start()
+        _DELAY_STARTED = True
+
+
+def _schedule_after(delay_seconds: float, func, *args, **kwargs):
+    _ensure_delay_scheduler()
+    with _DELAY_LOCK:
+        heapq.heappush(
+            _DELAY_QUEUE,
+            (time.monotonic() + max(0.0, float(delay_seconds or 0)), next(_DELAY_SEQ), func, args, kwargs),
+        )
+        _DELAY_LOCK.notify()
 
 
 # ── LLM Factories (OpenAI-compatible routing → Ollama Cloud or local /v1) ──────
@@ -170,10 +218,7 @@ def _get_available_unit(unit_type: str, incident_lat: float, incident_lon: float
     if not units:
         return None
     def dist(u):
-        dlat = math.radians(u["base_lat"] - incident_lat)
-        dlon = math.radians(u["base_lon"] - incident_lon)
-        a = math.sin(dlat/2)**2 + math.cos(math.radians(incident_lat)) * math.cos(math.radians(u["base_lat"])) * math.sin(dlon/2)**2
-        return 6371 * 2 * math.asin(math.sqrt(a))
+        return haversine(incident_lat, incident_lon, u["base_lat"], u["base_lon"])
     units.sort(key=dist)
     best = units[0]
     best["distance_km"] = dist(best)
@@ -230,10 +275,7 @@ def _get_deployed_unit(unit_type: str, incident_lat: float, incident_lon: float)
         score, raw_score = _pe.score_incident(inc_dict)
 
         # Calculate distance for tie-breaking
-        dlat = math.radians(u["base_lat"] - incident_lat)
-        dlon = math.radians(u["base_lon"] - incident_lon)
-        a = math.sin(dlat/2)**2 + math.cos(math.radians(incident_lat)) * math.cos(math.radians(u["base_lat"])) * math.sin(dlon/2)**2
-        dist_km = 6371 * 2 * math.asin(math.sqrt(a))
+        dist_km = haversine(incident_lat, incident_lon, u["base_lat"], u["base_lon"])
 
         candidates.append({
             **u,
@@ -406,6 +448,9 @@ def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse
         med = [v["id"] for v in chunk if v["needs_medical"]]
         shl = [v["id"] for v in chunk if not v["needs_medical"]]
         conn = get_connection()
+        critical_med = sum(
+            1 for v in chunk if v["needs_medical"] and v["severity"] == "Critical"
+        )
         if med:
             conn.execute(
                 "UPDATE victims SET status='Admitted', assigned_resource_id=?, "
@@ -417,6 +462,14 @@ def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse
                 "admission_time=CURRENT_TIMESTAMP, placed_at=? WHERE id IN (%s)"
                 % ",".join("?" * len(shl)), (res["id"], res["name"], *shl))
         conn.commit(); conn.close()
+        if critical_med:
+            er_got = claim_er_slots(res["id"], critical_med)
+            if er_got < critical_med:
+                _log_dispatch_event(
+                    incident_id, "SHELTER_FALLBACK",
+                    f"{critical_med - er_got} critical victim(s) admitted to {res['name']} "
+                    "without a dedicated ER slot; using general bed capacity.",
+                )
         if res["id"] != primary_resource_id:
             cross = res["id"] in cross_type_ids
             push_sse(f"[Capacity] Re-routed {got} victim(s) from Incident #{incident_id} "
@@ -445,61 +498,206 @@ def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse
     return (placed, deferred)
 
 
-def _complete_admission(incident_id: int, resource_id: int, push_sse):
-    """
-    Simulate hospital/shelter check-in with configurable delay.
-    Resource capacity is ONLY decremented AFTER the delay completes.
-    """
-    # Guard: if override happened before admission even started, exit immediately
-    conn = get_connection()
-    status_row = conn.execute("SELECT status FROM incidents WHERE id=?", (incident_id,)).fetchone()
-    conn.close()
-    if status_row and dict(status_row)["status"] == "PAUSED_BY_OVERRIDE":
-        return  # Pre-empted before admission started; resumption handled by _restart_admission_for_paused
-
-    _log_dispatch_event(incident_id, "ADMISSION_START",
-                        f"Admission simulation started ({ADMISSION_DELAY_SECONDS}s delay). Victims In-Transit.")
-    push_sse(f"[Admission] 🏥 Check-in simulation started — {ADMISSION_DELAY_SECONDS}s delay...")
-
-    # Cancellable sleep: threading.Event.wait returns True if cancelled, False if it timed out normally.
-    cancel_event = threading.Event()
-    with _ADMISSION_LOCK:
-        _ADMISSION_CANCEL_EVENTS[incident_id] = cancel_event
-
-    cancelled = cancel_event.wait(timeout=ADMISSION_DELAY_SECONDS)
-
-    with _ADMISSION_LOCK:
-        _ADMISSION_CANCEL_EVENTS.pop(incident_id, None)
-
-    if cancelled:
-        push_sse(f"[Admission Paused] ⏸ Incident #{incident_id} admission preempted by override. Timer deleted.")
-        _log_dispatch_event(incident_id, "OVERRIDE_PAUSE",
-                            f"Admission timer cancelled for incident #{incident_id} — preempted by higher-priority override. Will reset to {ADMISSION_DELAY_SECONDS}s on resume.")
-        return  # early exit — do NOT commit victims or decrement capacity
-
+def _complete_admission_now(incident_id: int, resource_id: int, push_sse):
     if resource_id:
-        # Priority-aware admission: highest-acuity victims get the scarce beds,
-        # overflow cascades to the next-nearest resource, the rest are Deferred.
-        placed, deferred = _place_victims_priority(incident_id, resource_id, push_sse)
+        _place_victims_priority(incident_id, resource_id, push_sse)
 
         conn = get_connection()
-        # victims_rescued counts everyone the unit pulled out (incl. those Deferred
-        # for a bed — they were rescued, just awaiting admission capacity).
         total_rescued = conn.execute(
             "SELECT COUNT(*) FROM victims WHERE incident_id=?", (incident_id,)
         ).fetchone()[0]
         conn.execute(
             "UPDATE rescue_unit_assignments SET victims_rescued=? WHERE incident_id=? "
             "AND status IN ('Dispatched','Rescue_Complete','Returned')",
-            (total_rescued, incident_id)
+            (total_rescued, incident_id),
         )
         conn.commit()
         conn.close()
 
     _log_dispatch_event(incident_id, "ADMISSION_COMPLETE",
                         f"Admission complete. Resource #{resource_id} capacity decremented.")
-    push_sse(f"[Admission Complete] ✅ Victims admitted — resource capacity updated.")
+    push_sse("[Admission Complete] Victims admitted - resource capacity updated.")
+    return True
 
+
+def _schedule_admission_complete(incident_id: int, resource_id: int, push_sse, on_complete=None):
+    cancel_event = threading.Event()
+    with _ADMISSION_LOCK:
+        _ADMISSION_CANCEL_EVENTS[incident_id] = cancel_event
+
+    conn = get_connection()
+    status_row = conn.execute("SELECT status FROM incidents WHERE id=?", (incident_id,)).fetchone()
+    conn.close()
+    if status_row and dict(status_row)["status"] == "PAUSED_BY_OVERRIDE":
+        with _ADMISSION_LOCK:
+            _ADMISSION_CANCEL_EVENTS.pop(incident_id, None)
+        return False
+
+    _log_dispatch_event(incident_id, "ADMISSION_START",
+                        f"Admission simulation started ({ADMISSION_DELAY_SECONDS}s delay). Victims In-Transit.")
+    push_sse(f"[Admission] Check-in simulation started - {ADMISSION_DELAY_SECONDS}s delay...")
+
+    def _finish():
+        with _ADMISSION_LOCK:
+            _ADMISSION_CANCEL_EVENTS.pop(incident_id, None)
+        conn2 = get_connection()
+        status_row2 = conn2.execute("SELECT status FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        conn2.close()
+        if cancel_event.is_set() or (status_row2 and dict(status_row2)["status"] == "PAUSED_BY_OVERRIDE"):
+            push_sse(f"[Admission Paused] Incident #{incident_id} admission preempted by override. Timer deleted.")
+            _log_dispatch_event(incident_id, "OVERRIDE_PAUSE",
+                                f"Admission timer cancelled for incident #{incident_id}.")
+            return
+        completed = _complete_admission_now(incident_id, resource_id, push_sse)
+        if completed and on_complete:
+            on_complete()
+
+    _schedule_after(ADMISSION_DELAY_SECONDS, _finish)
+    return True
+
+
+def _deferred_victim_count(incident_id: int) -> int:
+    conn = get_connection()
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM victims WHERE incident_id=? AND status='Deferred'",
+            (incident_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _resolve_incident_if_fully_placed(incident_id: int, push_sse=None) -> bool:
+    deferred = _deferred_victim_count(incident_id)
+    if deferred:
+        _log_dispatch_event(
+            incident_id, "ADMISSION_COMPLETE",
+            f"Admission partially complete; {deferred} victim(s) deferred pending capacity. "
+            "Incident remains Rescue_Complete instead of Resolved.",
+        )
+        if push_sse:
+            push_sse(
+                f"[Partial Admission] {deferred} victim(s) deferred - incident remains open."
+            )
+        return False
+    conn = get_connection()
+    conn.execute(
+        "UPDATE incidents SET status='Resolved' WHERE id=? AND status='Rescue_Complete'",
+        (incident_id,),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def _resource_for_deferred_incident(incident_id: int) -> int | None:
+    conn = get_connection()
+    inc_row = conn.execute(
+        """SELECT id, lat, lon, medical_cnt, is_lgbtq, is_disability, flood_level, assigned_resource_id
+           FROM incidents WHERE id=?""",
+        (incident_id,),
+    ).fetchone()
+    if not inc_row:
+        conn.close()
+        return None
+    inc = dict(inc_row)
+    deferred_med = conn.execute(
+        "SELECT COUNT(*) FROM victims WHERE incident_id=? AND status='Deferred' AND needs_medical=1",
+        (incident_id,),
+    ).fetchone()[0]
+    conn.close()
+
+    if inc.get("assigned_resource_id"):
+        return inc["assigned_resource_id"]
+    needs_medical = deferred_med > 0 or (inc.get("medical_cnt") or 0) > 0
+    nearest = nearest_resource(
+        inc["lat"], inc["lon"], _fetch_resources(),
+        resource_type="Hospital" if needs_medical else "Shelter",
+        require_inclusive=bool(inc.get("is_lgbtq") or inc.get("is_disability")),
+        flood_level=int(inc.get("flood_level") or 0),
+    )
+    if not nearest:
+        nearest = _find_external_resource(
+            inc["lat"], inc["lon"], "Hospital" if needs_medical else "Shelter", lambda msg: None
+        )
+    return nearest["id"] if nearest else None
+
+
+def retry_deferred_admissions_once(push_sse=None) -> int:
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT DISTINCT incident_id
+           FROM victims
+           WHERE status='Deferred'
+           ORDER BY incident_id"""
+    ).fetchall()
+    conn.close()
+
+    retried = 0
+    for row in rows:
+        iid = dict(row)["incident_id"]
+        resource_id = _resource_for_deferred_incident(iid)
+        if not resource_id:
+            continue
+        conn2 = get_connection()
+        moved = conn2.execute(
+            "UPDATE victims SET status='In_Transit' WHERE incident_id=? AND status='Deferred'",
+            (iid,),
+        ).rowcount
+        conn2.commit()
+        conn2.close()
+        if not moved:
+            continue
+        retried += moved
+        _log_dispatch_event(
+            iid, "ADMISSION_START",
+            f"Retrying {moved} deferred victim(s) after capacity update at resource #{resource_id}.",
+        )
+        _place_victims_priority(iid, resource_id, push_sse or (lambda msg: None))
+        _resolve_incident_if_fully_placed(iid, push_sse)
+    return retried
+
+
+def simulate_resource_discharges_once(max_per_resource: int = 1) -> tuple[int, int]:
+    if not DISCHARGE_SIM_ENABLED or max_per_resource <= 0:
+        return (0, 0)
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT id
+           FROM resources
+           WHERE status IN ('Active','Full')
+             AND (cap_avail < cap_total OR er_avail < er_total)"""
+    ).fetchall()
+    conn.close()
+
+    beds = ers = 0
+    for row in rows:
+        b, e = release_capacity(dict(row)["id"], beds=max_per_resource, er_slots=max_per_resource)
+        beds += b
+        ers += e
+    return (beds, ers)
+
+
+def _record_allocation(incident_id: int, resource_id: int | None,
+                       agency_ids=None, eta_minutes: float | None = None,
+                       distance_km: float | None = None):
+    if not resource_id:
+        return
+    conn = get_connection()
+    conn.execute(
+        """INSERT INTO allocations
+           (incident_id, resource_id, agency_ids, eta_minutes, distance_km)
+           VALUES (?,?,?,?,?)""",
+        (
+            incident_id,
+            resource_id,
+            json.dumps(agency_ids or []),
+            eta_minutes,
+            distance_km,
+        ),
+    )
+    conn.commit()
+    conn.close()
     return True
 
 
@@ -545,8 +743,6 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
     def _complete():
         try:
             # Simulate travel-to-incident + pickup; unit is Deployed until this clears.
-            time.sleep(RESCUE_PICKUP_SECONDS)
-
             # ── Step 1: Rescue complete — pick up victims ─────────────────────
             conn = get_connection()
             conn.execute(
@@ -605,23 +801,14 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
             _dispatch_pending_by_priority(unit_id, push_sse)
 
             # ── Step 4: Hospital/shelter admission runs independently ──────────
-            #    (no boat held; only decrements beds when it completes)
-            completed = _complete_admission(incident_id, resource_id, push_sse)
-            if not completed:
-                # Admission preempted by override; resumption handled elsewhere.
-                return
+            #    (no boat held; only decrements beds when it completes). Its
+            #    completion callback marks Resolved (unless victims are Deferred)
+            #    and auto-resumes any incidents this one displaced.
+            def _after_admission():
+                _resolve_incident_if_fully_placed(incident_id, push_sse)
+                _resume_paused_incidents(incident_id, push_sse)
 
-            # ── Step 5: Mark incident Resolved ────────────────────────────────
-            conn = get_connection()
-            conn.execute(
-                "UPDATE incidents SET status='Resolved' WHERE id=? AND status='Rescue_Complete'",
-                (incident_id,)
-            )
-            conn.commit()
-            conn.close()
-
-            # ── Step 6: Auto-resume any incidents this one displaced ──────────
-            _resume_paused_incidents(incident_id, push_sse)
+            _schedule_admission_complete(incident_id, resource_id, push_sse, _after_admission)
         except Exception as e:
             # Never strand the unit on a transient error (e.g. SQLite "database is
             # locked"): release it if it's still tied to this incident, and log.
@@ -629,8 +816,7 @@ def _schedule_rescue_complete(assignment_id: int, unit_id: int, incident_id: int
             push_sse(f"[ERROR] Mission thread for Incident #{incident_id} failed: {str(e)[:160]}. Unit #{unit_id} released.")
             print(f"[LIFECYCLE ERROR] Incident #{incident_id}, unit #{unit_id}: {e}")
 
-    t = threading.Thread(target=_complete, daemon=True)
-    t.start()
+    _schedule_after(RESCUE_PICKUP_SECONDS, _complete)
 
 
 # ── Min-cost (Hungarian) allocation ───────────────────────────────────────────
@@ -645,10 +831,7 @@ def _required_unit_type(inc: dict) -> str:
 
 
 def _haversine_km(lat1, lon1, lat2, lon2) -> float:
-    dlat = math.radians(lat2 - lat1); dlon = math.radians(lon2 - lon1)
-    a = (math.sin(dlat/2)**2
-         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon/2)**2)
-    return 6371 * 2 * math.asin(math.sqrt(a))
+    return haversine(lat1, lon1, lat2, lon2)
 
 
 def _assignment_eta(unit: dict, inc: dict) -> float:
@@ -713,6 +896,7 @@ def _dispatch_unit_to_incident(unit_info: dict, inc: dict, eta: float, push_sse)
     concurrent queue drains can't double-dispatch. Returns True if dispatched.
     """
     iid = inc["id"]; uid = unit_info["id"]
+    prior_status = inc.get("status") if inc.get("status") in ("Pending", "Triage_Complete") else "Pending"
     conn = get_connection()
     inc_ok = conn.execute(
         "UPDATE incidents SET status='Dispatched' WHERE id=? AND status IN ('Pending','Triage_Complete')",
@@ -725,7 +909,10 @@ def _dispatch_unit_to_incident(unit_info: dict, inc: dict, eta: float, push_sse)
             (iid, uid)
         ).rowcount == 1
         if not unit_ok:  # lost the unit to another drain — revert the incident
-            conn.execute("UPDATE incidents SET status='Pending' WHERE id=? AND status='Dispatched'", (iid,))
+            conn.execute(
+                "UPDATE incidents SET status=? WHERE id=? AND status='Dispatched'",
+                (prior_status, iid),
+            )
     conn.commit(); conn.close()
     if not (inc_ok and unit_ok):
         return False
@@ -754,6 +941,7 @@ def _dispatch_unit_to_incident(unit_info: dict, inc: dict, eta: float, push_sse)
     resource_id = nearest["id"] if nearest else None
     if nearest:
         push_sse(f"[Min-Cost Placement] Victims -> {nearest['name']}")
+    _record_allocation(iid, resource_id, None, eta, dist_km)
 
     _schedule_rescue_complete(assignment_id, uid, iid, eta, resource_id, push_sse)
     return True
@@ -827,6 +1015,8 @@ def recover_stranded_units():
 def start_reaper():
     """Start the background stranded-unit reaper (idempotent per process)."""
     def _loop():
+        last_deferred_retry = 0.0
+        last_discharge = 0.0
         while True:
             time.sleep(REAPER_INTERVAL_SECONDS)
             try:
@@ -839,6 +1029,17 @@ def start_reaper():
                             _dispatch_pending_by_priority(uid, lambda msg: None)
                         except Exception as e:
                             print(f"[Reaper] dispatch after recovery failed for unit {uid}: {e}")
+                now = time.monotonic()
+                if DISCHARGE_SIM_ENABLED and now - last_discharge >= DISCHARGE_INTERVAL_SECONDS:
+                    beds, ers = simulate_resource_discharges_once()
+                    last_discharge = now
+                    if beds or ers:
+                        print(f"[Reaper] simulated discharge released {beds} bed(s), {ers} ER slot(s).")
+                if now - last_deferred_retry >= DEFERRED_RETRY_INTERVAL_SECONDS:
+                    retried = retry_deferred_admissions_once(lambda msg: None)
+                    last_deferred_retry = now
+                    if retried:
+                        print(f"[Reaper] retried {retried} deferred victim admission(s).")
             except Exception as e:
                 print(f"[Reaper] cycle error: {e}")
 
@@ -1058,28 +1259,18 @@ def _restart_admission_for_paused(paused_iid: int):
             aadhar_id=dict(v).get("aadhar_id"),
         )
 
-    def _do_resume():
-        try:
-            # noop push_sse: dispatch events + audit logs provide full traceability
-            _complete_admission(paused_iid, resource_id, lambda msg: None)
-            # Guard: only mark Resolved if admission wasn't cancelled by a second override
-            conn2 = get_connection()
-            inc_row = conn2.execute(
-                "SELECT status FROM incidents WHERE id=?", (paused_iid,)
-            ).fetchone()
-            current = dict(inc_row)["status"] if inc_row else None
-            conn2.close()
-            if current == "Rescue_Complete":
-                conn3 = get_connection()
-                conn3.execute(
-                    "UPDATE incidents SET status='Resolved' WHERE id=?", (paused_iid,)
-                )
-                conn3.commit()
-                conn3.close()
-        except Exception as e:
-            print(f"[LIFECYCLE ERROR] resume admission for Incident #{paused_iid}: {e}")
+    def _after_resume():
+        conn2 = get_connection()
+        inc_row = conn2.execute(
+            "SELECT status FROM incidents WHERE id=?", (paused_iid,)
+        ).fetchone()
+        current = dict(inc_row)["status"] if inc_row else None
+        conn2.close()
+        if current == "Rescue_Complete":
+            _resolve_incident_if_fully_placed(paused_iid)
 
-    threading.Thread(target=_do_resume, daemon=True).start()
+    _schedule_admission_complete(paused_iid, resource_id, lambda msg: None, _after_resume)
+    return
 
 
 def _get_agencies(category: str) -> list:
@@ -1109,10 +1300,7 @@ def _find_external_resource(lat: float, lon: float, resource_type: str, push_sse
     if available:
         # Sort by distance
         def dist(r):
-            dlat = math.radians(r["lat"] - lat)
-            dlon = math.radians(r["lon"] - lon)
-            a = math.sin(dlat/2)**2 + math.cos(math.radians(lat)) * math.cos(math.radians(r["lat"])) * math.sin(dlon/2)**2
-            return 6371 * 2 * math.asin(math.sqrt(a))
+            return haversine(lat, lon, r["lat"], r["lon"])
         available.sort(key=dist)
         fallback = available[0]
         push_sse(f"[Shelter Fallback] ⚠️ Local {resource_type} capacity exhausted. Routing to {fallback['name']} ({fallback['type']}).")
@@ -1168,6 +1356,43 @@ def _compute_eta(distance_km: float, flood_level: int) -> float:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# LLM prompt input helpers
+
+def _scrub_incident_for_llm(incident: Dict[str, Any]) -> Dict[str, Any]:
+    pii_or_untrusted = {"phone", "victim_name", "aadhar_id", "extra_comments"}
+    scrubbed = {k: v for k, v in incident.items() if k not in pii_or_untrusted}
+    scrubbed["_note"] = (
+        "PII fields and citizen free-text comments were redacted before AI analysis. "
+        "Dispatch uses deterministic DB fields, not prompt text."
+    )
+    if incident.get("extra_comments"):
+        scrubbed["extra_comments_redacted"] = True
+    return scrubbed
+
+
+def _legal_kb_context(incident: Dict[str, Any]) -> str:
+    try:
+        from ingest_kb import query_kb
+
+        question = (
+            "Disaster Management Act 2005 equitable triage emergency dispatch "
+            f"{incident.get('emergency_type', 'Other')} flood level {incident.get('flood_level', 0)}"
+        )
+        hits = query_kb(question, region="Kerala", category="Act", n=2)
+    except Exception:
+        return "Knowledge-base context unavailable; use the embedded DM Act section checklist."
+
+    if not hits:
+        return "Knowledge-base context unavailable; use the embedded DM Act section checklist."
+    lines = []
+    for hit in hits[:2]:
+        text = " ".join(str(hit.get("text", "")).split())
+        if len(text) > 500:
+            text = text[:500] + "..."
+        lines.append(f"- {hit.get('source', 'Unknown')}: {text}")
+    return "\n".join(lines)
+
+
 # CREW BUILDER
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1178,9 +1403,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
     # Strip all personal identifiers before injecting into LLM prompts.
     # The LLMs never see real Aadhaar, phone numbers, or victim names.
     # Actual dispatch uses real data from the database — not LLM output.
-    PII_FIELDS = ["phone", "victim_name", "aadhar_id"]
-    scrubbed = {k: v for k, v in incident.items() if k not in PII_FIELDS}
-    scrubbed["_note"] = "PII fields redacted for AI safety. Dispatch uses real DB data."
+    scrubbed = _scrub_incident_for_llm(incident)
     ijson = json.dumps(scrubbed, indent=2)
 
     flood_level    = int(incident.get("flood_level", 0))
@@ -1199,6 +1422,7 @@ def build_crew(incident: Dict[str, Any], step_callback=None) -> Crew:
         "nearest_hospital": nearest_hosp,
         "nearest_shelter":  nearest_shlt,
     }, indent=2)
+    legal_kb = _legal_kb_context(incident)
 
     # Determine required unit type
     if emergency_type == "Flood":
@@ -1336,6 +1560,9 @@ You are the legal auditor. Based on the situation report:
 5. Provide your consensus priority score (0-150) as a single integer on the last line, prefixed with CONSENSUS_SCORE:
 
 INCIDENT ID: {iid}
+
+LEGAL KNOWLEDGE BASE CONTEXT:
+{legal_kb}
 """,
         expected_output="APPROVED or REJECTED, legal citation (DM Act 2005 Sec 30/34), VIP status, consensus score.",
         agent=strategy_lead,
@@ -1497,6 +1724,7 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
     flood_level    = int(incident.get("flood_level", 0))
     emergency_type = incident.get("emergency_type", "Other")
     aadhar_id      = incident.get("aadhar_id")
+    fleet_summary  = "QUEUED"
 
     # ── Step 1: IMMEDIATE Agency Notification ─────────────────────────────────
     if emergency_type == "Flood":
@@ -1572,10 +1800,30 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
     # ── Rescue Unit Assignment ─────────────────────────────────────────────
     resource_id = None
     if unit_type:
-        unit = _get_available_unit(unit_type, incident["lat"], incident["lon"])
+        unit = None
+        dispatched_current = False
+        available_count = fleet_status.get(unit_type, {}).get("available", 0)
+
+        if available_count > 0:
+            plan = compute_allocation_plan(unit_type)
+            if plan:
+                push_sse(
+                    f"[Min-Cost Allocator] {unit_type}: evaluating {len(plan)} "
+                    "priority-banded match(es) for initial dispatch."
+                )
+            for p in plan:
+                ok = _dispatch_unit_to_incident(p["unit"], p["incident"], p["eta"], push_sse)
+                if p["incident"]["id"] == iid and ok:
+                    dispatched_current = True
+                    fleet_summary = "DISPATCHED"
+            if not dispatched_current:
+                push_sse(
+                    f"[Queue] Available {unit_type} unit(s) were assigned to higher-priority "
+                    "pending incidents; this incident remains queued."
+                )
 
         # No available unit — attempt override reassignment if approved
-        if not unit:
+        if not unit and not dispatched_current and available_count == 0:
             if override_result.get("override_approved"):
                 unit = _get_deployed_unit(unit_type, incident["lat"], incident["lon"])
                 if unit:
@@ -1638,6 +1886,7 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
         if unit:
             eta = _compute_eta(unit["distance_km"], flood_level)
             assignment_id = _assign_rescue_unit(iid, unit, eta)
+            fleet_summary = "DISPATCHED"
 
             _log_dispatch_event(iid, "DISPATCHED",
                                 f"{unit['name']} dispatched — ETA {eta} min ({unit['distance_km']:.1f} km).",
@@ -1668,6 +1917,10 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
             if nearest:
                 resource_id = nearest["id"]
                 push_sse(f"[Placement] Victims → {nearest['name']} ({nearest.get('distance_km', '?')} km)")
+
+            _record_allocation(
+                iid, resource_id, notified_agencies, eta, unit.get("distance_km")
+            )
 
             # Schedule rescue + admission simulation
             _schedule_rescue_complete(assignment_id, unit["id"], iid, eta, resource_id, push_sse)
@@ -1721,6 +1974,7 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
                 )
 
                 # Place victims in transit and run admission simulation
+                _record_allocation(iid, resource_id, notified_agencies, None, nearest.get("distance_km"))
                 _place_victims_in_transit(iid)
                 _log_dispatch_event(iid, "TRIAGE_COMPLETE",
                     f"Technical response dispatched. {total_victims} victim(s) "
@@ -1733,19 +1987,23 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
                 def _humanitarian_complete(h_iid=_humanitarian_iid,
                                            h_resource_id=_humanitarian_resource_id):
                     try:
-                        _complete_admission(h_iid, h_resource_id, push_sse)
-                        conn_h = get_connection()
-                        conn_h.execute(
-                            "UPDATE incidents SET status='Resolved' WHERE id=?", (h_iid,)
-                        )
-                        conn_h.commit()
-                        conn_h.close()
+                        _complete_admission_now(h_iid, h_resource_id, push_sse)
+                        resolved = _resolve_incident_if_fully_placed(h_iid, push_sse)
+                        if not resolved:
+                            return
                         push_sse(f"[Resolved] Incident #{h_iid} — humanitarian end-state reached.")
                     except Exception as e:
                         push_sse(f"[ERROR] Humanitarian admission for Incident #{h_iid} failed: {str(e)[:140]}")
                         print(f"[LIFECYCLE ERROR] humanitarian Incident #{h_iid}: {e}")
 
-                threading.Thread(target=_humanitarian_complete, daemon=True).start()
+                def _after_humanitarian():
+                    resolved = _resolve_incident_if_fully_placed(_humanitarian_iid, push_sse)
+                    if resolved:
+                        push_sse(f"[Resolved] Incident #{_humanitarian_iid} - humanitarian end-state reached.")
+
+                _schedule_admission_complete(
+                    _humanitarian_iid, _humanitarian_resource_id, push_sse, _after_humanitarian
+                )
             else:
                 push_sse(
                     f"[CRITICAL] No available {dest_type} for {total_victims} victim(s). "
@@ -1834,11 +2092,10 @@ def run_crew_and_dispatch(incident: Dict[str, Any], push_sse) -> str:
             push_sse(f"[Crew ERROR] AI crew failed: {str(e)[:200]}. Dispatch proceeded with deterministic scoring.")
             print(f"[CREW ERROR] Incident #{iid}: {e}")
 
-    threading.Thread(target=_run_crew_background, daemon=True).start()
+    _LIFECYCLE_EXECUTOR.submit(_run_crew_background)
 
     # ── Structured Output Summary ──────────────────────────────────────────
     agency_summary = ", ".join(notified_agencies[:3]) if notified_agencies else "None"
-    fleet_summary  = "DISPATCHED"
     welfare_summary = "Hospital" if incident.get("medical_cnt", 0) > 0 or incident.get("severity") in ("Critical", "High") else "Shelter"
     if incident.get("total_victims", 0) == 0:
         welfare_summary = "N/A (no victims)"

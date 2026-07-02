@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { apiFetch, FLOOD_LABELS, maskAadhaar } from "../api";
+import { apiFetch, FLOOD_LABELS } from "../api";
 
 // ── Chatbot Phases ───────────────────────────────────────────────────────────
 const PHASE = {
@@ -164,7 +164,9 @@ export default function SosPage() {
 
   // ── Initial message ──────────────────────────────────────────────────────
   useEffect(() => {
-    addBot("Emergency SOS: Kerala Flood Rescue Portal\n\nI'll guide you through the rescue request process. Your location will be auto-detected.\n\nQ1: How many victims require rescue?", 300);
+    const initial = setTimeout(() => {
+      addBot("Emergency SOS: Kerala Flood Rescue Portal\n\nI'll guide you through the rescue request process. Your location will be auto-detected.\n\nQ1: How many victims require rescue?", 300);
+    }, 0);
     // Auto-detect GPS
     if ("geolocation" in navigator) {
       navigator.geolocation.getCurrentPosition(
@@ -181,11 +183,14 @@ export default function SosPage() {
         { enableHighAccuracy: true, timeout: 10000 }
       );
     } else {
-      setLat("8.5150");
-      setLon("76.9300");
-      setLocationReady(true);
+      setTimeout(() => {
+        setLat("8.5150");
+        setLon("76.9300");
+        setLocationReady(true);
+      }, 0);
     }
-  }, []);
+    return () => clearTimeout(initial);
+  }, [addBot]);
 
   // ── Phase Handlers ────────────────────────────────────────────────────────
   const handleVictimCount = () => {

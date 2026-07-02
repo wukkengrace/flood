@@ -91,6 +91,50 @@ def claim_beds(resource_id: int, n: int) -> int:
         return claimed
 
 
+def claim_er_slots(resource_id: int, n: int) -> int:
+    """Atomically claim up to `n` ER slots for critical medical admissions."""
+    if n <= 0:
+        return 0
+    with db_tx() as conn:
+        claimed = 0
+        for _ in range(n):
+            got = conn.execute(
+                "UPDATE resources SET er_avail = er_avail - 1 "
+                "WHERE id = ? AND er_avail >= 1",
+                (resource_id,),
+            ).rowcount
+            if got != 1:
+                break
+            claimed += 1
+        return claimed
+
+
+def release_capacity(resource_id: int, beds: int = 0, er_slots: int = 0) -> tuple[int, int]:
+    """Release up to `beds` general beds and `er_slots` ER slots without exceeding totals."""
+    if beds <= 0 and er_slots <= 0:
+        return (0, 0)
+    with db_tx() as conn:
+        row = conn.execute(
+            "SELECT cap_total, cap_avail, er_total, er_avail FROM resources WHERE id=?",
+            (resource_id,),
+        ).fetchone()
+        if not row:
+            return (0, 0)
+
+        bed_release = max(0, min(beds, row["cap_total"] - row["cap_avail"]))
+        er_release = max(0, min(er_slots, row["er_total"] - row["er_avail"]))
+        if bed_release or er_release:
+            conn.execute(
+                """UPDATE resources
+                   SET cap_avail = cap_avail + ?,
+                       er_avail = er_avail + ?,
+                       status = CASE WHEN status='Full' THEN 'Active' ELSE status END
+                   WHERE id=?""",
+                (bed_release, er_release, resource_id),
+            )
+        return (bed_release, er_release)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # SCHEMA MIGRATIONS — idempotent, safe on fresh and existing databases
 # ══════════════════════════════════════════════════════════════════════════════

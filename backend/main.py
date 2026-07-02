@@ -25,6 +25,7 @@ load_dotenv()
 import json
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional, AsyncGenerator, List
@@ -45,6 +46,8 @@ import env_alerts
 
 # ── Configuration (env-driven) ────────────────────────────────────────────────
 ADMISSION_DELAY_SECONDS = int(os.getenv("ADMISSION_DELAY_SECONDS", "300"))
+CREW_THREAD_LIMIT = int(os.getenv("CREW_THREAD_LIMIT", "32"))
+SSE_MAX_MESSAGES = int(os.getenv("SSE_MAX_MESSAGES", "500"))
 # CORS: lock to explicit origins (comma-separated env), not the wildcard "*".
 CORS_ORIGINS = [
     o.strip() for o in os.getenv(
@@ -95,6 +98,8 @@ app.add_middleware(
 
 # In-memory SSE event queue: incident_id → list of messages
 sse_queues: dict[int, list[str]] = {}
+sse_lock = threading.Lock()
+crew_executor = ThreadPoolExecutor(max_workers=CREW_THREAD_LIMIT, thread_name_prefix="sentinel-crew")
 
 VIP_KEYWORDS = {"vip", "minister", "celebrity", "mla", "mp", "ias", "ips", "collector",
                 "politician", "officer", "influential", "important person"}
@@ -212,9 +217,15 @@ def _rows_to_list(rows) -> list[dict]:
 
 
 def _push_sse(incident_id: int, message: str):
-    if incident_id not in sse_queues:
-        sse_queues[incident_id] = []
-    sse_queues[incident_id].append(message)
+    with sse_lock:
+        q = sse_queues.setdefault(incident_id, [])
+        q.append(message)
+        if len(q) > SSE_MAX_MESSAGES:
+            del q[:-SSE_MAX_MESSAGES]
+
+
+def _start_crew_background(incident: dict):
+    crew_executor.submit(_run_crew_async, incident)
 
 
 def _check_fraud(aadhar_id: str) -> bool:
@@ -434,7 +445,7 @@ def get_audit(incident_id: Optional[int] = None):
     return logs
 
 
-@app.get("/api/allocations")
+@app.get("/api/allocations", dependencies=[Depends(require_admin)])
 def get_allocations():
     conn = get_connection()
     rows = conn.execute("""
@@ -559,7 +570,7 @@ def get_flood_labels():
     return FLOOD_LAYMAN_LABELS
 
 
-@app.get("/api/allocation-plan")
+@app.get("/api/allocation-plan", dependencies=[Depends(require_admin)])
 def get_allocation_plan():
     """
     Current GLOBAL min-cost (Hungarian) assignment of every available unit to the
@@ -584,7 +595,7 @@ def get_allocation_plan():
     return {"count": len(out), "assignments": out}
 
 
-@app.get("/api/env-alerts")
+@app.get("/api/env-alerts", dependencies=[Depends(require_admin)])
 def get_env_alerts():
     """
     District-level environmental warning board (rainfall / dam level / flood),
@@ -670,9 +681,7 @@ def create_incident(data: IncidentIn, background_tasks: BackgroundTasks):
     full_incident = incident_dict.copy()
     full_incident["id"] = incident_id
 
-    background_tasks.add_task(
-        threading.Thread(target=_run_crew_async, args=(full_incident,), daemon=True).start
-    )
+    _start_crew_background(full_incident)
 
     return {
         "incident_id": incident_id,
@@ -836,9 +845,7 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
     full_incident = incident_dict.copy()
     full_incident["id"] = incident_id
 
-    background_tasks.add_task(
-        threading.Thread(target=_run_crew_async, args=(full_incident,), daemon=True).start
-    )
+    _start_crew_background(full_incident)
 
     return {
         "incident_id": incident_id,
@@ -870,20 +877,28 @@ async def stream_thought_trace(incident_id: int):
         timeout = 900
         elapsed = 0
 
-        while elapsed < timeout:
-            msgs = sse_queues.get(incident_id, [])
-            while sent < len(msgs):
-                msg = msgs[sent]
-                yield f"data: {json.dumps({'message': msg, 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
-                sent += 1
+        try:
+            while elapsed < timeout:
+                with sse_lock:
+                    msgs = list(sse_queues.get(incident_id, []))
+                terminal = False
+                while sent < len(msgs):
+                    msg = msgs[sent]
+                    yield f"data: {json.dumps({'message': msg, 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
+                    sent += 1
+                    if msg.startswith("[DONE]") or msg.startswith("[ERROR]"):
+                        terminal = True
 
-            if sent > 0 and msgs and msgs[-1].startswith("[DONE]"):
-                break
+                if terminal:
+                    break
 
-            await asyncio.sleep(0.5)
-            elapsed += 0.5
+                await asyncio.sleep(0.5)
+                elapsed += 0.5
 
-        yield f"data: {json.dumps({'message': '[STREAM_END]', 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
+            yield f"data: {json.dumps({'message': '[STREAM_END]', 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
+        finally:
+            with sse_lock:
+                sse_queues.pop(incident_id, None)
 
     return StreamingResponse(
         event_generator(),

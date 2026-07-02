@@ -1,79 +1,45 @@
-"""Deep test: verify schema migrations and data integrity."""
-import sqlite3
 import os
+import sys
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "sentinel.db")
-conn = sqlite3.connect(DB_PATH)
-conn.row_factory = sqlite3.Row
+sys.path.insert(0, os.path.dirname(__file__))
 
-print("=" * 60)
-print("SCHEMA VERIFICATION FOR sentinel.db")
-print("=" * 60)
+import pytest
 
-# ── 1. Victims table ─────────────────────────────────────────
-print("\n=== VICTIMS TABLE COLUMNS ===")
-cols = conn.execute("PRAGMA table_info(victims)").fetchall()
-victim_cols = []
-for c in cols:
-    victim_cols.append(c[1])
-    print(f"  {c[1]:25s} {c[2]:15s} default={c[4]}")
+import database
 
-expected_victim_cols = ["admission_time", "placed_at", "rescue_unit"]
-for ec in expected_victim_cols:
-    status = "[OK] PRESENT" if ec in victim_cols else "[X] MISSING"
-    print(f"  > {ec}: {status}")
 
-# Check if Deferred is allowed
-print("\n=== VICTIMS STATUS CHECK ===")
-try:
+@pytest.fixture
+def temp_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "schema.db"))
+    database.init_db()
+    yield
+
+
+def _columns(table):
+    conn = database.get_connection()
+    cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    conn.close()
+    return cols
+
+
+def test_expected_migration_columns_exist(temp_db):
+    assert {"admission_time", "placed_at", "rescue_unit"}.issubset(_columns("victims"))
+    assert {"paused_by_incident_id", "assigned_resource_id"}.issubset(_columns("incidents"))
+    assert "rescue_unit_name" in _columns("rescue_unit_assignments")
+
+
+def test_deferred_status_and_override_events_exist(temp_db):
+    conn = database.get_connection()
+    conn.execute("PRAGMA foreign_keys=OFF")
     conn.execute("INSERT INTO victims (incident_id, status) VALUES (-999, 'Deferred')")
-    conn.execute("DELETE FROM victims WHERE incident_id = -999")
-    print("  Deferred status: [OK] ALLOWED")
-except Exception as e:
-    print(f"  Deferred status: [X] BLOCKED ({e})")
-
-# ── 2. Incidents table ────────────────────────────────────────
-print("\n=== INCIDENTS TABLE COLUMNS ===")
-cols = conn.execute("PRAGMA table_info(incidents)").fetchall()
-incident_cols = []
-for c in cols:
-    incident_cols.append(c[1])
-    print(f"  {c[1]:25s} {c[2]:15s} default={c[4]}")
-
-expected_inc_cols = ["paused_by_incident_id", "assigned_resource_id"]
-for ec in expected_inc_cols:
-    status = "[OK] PRESENT" if ec in incident_cols else "[X] MISSING"
-    print(f"  > {ec}: {status}")
-
-# ── 3. Rescue Unit Assignments ────────────────────────────────
-print("\n=== RESCUE_UNIT_ASSIGNMENTS COLUMNS ===")
-cols = conn.execute("PRAGMA table_info(rescue_unit_assignments)").fetchall()
-rua_cols = []
-for c in cols:
-    rua_cols.append(c[1])
-    print(f"  {c[1]:25s} {c[2]:15s} default={c[4]}")
-
-status = "[OK] PRESENT" if "rescue_unit_name" in rua_cols else "[X] MISSING"
-print(f"  > rescue_unit_name: {status}")
-
-# ── 4. Dispatch Events CHECK ─────────────────────────────────
-print("\n=== DISPATCH_EVENTS CHECK CONSTRAINT ===")
-for evt in ["OVERRIDE_PAUSE", "OVERRIDE_RESUME"]:
-    try:
-        conn.execute(f"INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, '{evt}', 'test')")
-        conn.execute("DELETE FROM dispatch_events WHERE incident_id = -999")
-        print(f"  {evt}: [OK] ALLOWED")
-    except Exception as e:
-        print(f"  {evt}: [X] BLOCKED ({e})")
-
-# ── 5. Existing data integrity ────────────────────────────────
-print("\n=== DATA INTEGRITY ===")
-for table in ["incidents", "victims", "rescue_units", "rescue_unit_assignments", "dispatch_events", "audit_logs", "resources"]:
-    try:
-        count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        print(f"  {table:30s} -> {count} rows")
-    except Exception as e:
-        print(f"  {table:30s} -> ERROR: {e}")
-
-conn.close()
-print("\n[OK] Schema verification complete.")
+    for evt in ("OVERRIDE_PAUSE", "OVERRIDE_RESUME"):
+        conn.execute(
+            "INSERT INTO dispatch_events (incident_id, event_type, message) VALUES (-999, ?, 'test')",
+            (evt,),
+        )
+    conn.commit()
+    victim_count = conn.execute("SELECT COUNT(*) FROM victims WHERE incident_id=-999").fetchone()[0]
+    event_count = conn.execute("SELECT COUNT(*) FROM dispatch_events WHERE incident_id=-999").fetchone()[0]
+    conn.close()
+    assert victim_count == 1
+    assert event_count == 2

@@ -3,7 +3,7 @@
  * Used by both /sos and /admin pages.
  */
 
-export const API = "http://localhost:8000/api";
+export const API = import.meta.env.VITE_API_URL || "/api";
 
 // Admin key for protected endpoints (set VITE_ADMIN_KEY to match the backend's
 // ADMIN_API_KEY). When neither is set the backend runs in open demo mode.
