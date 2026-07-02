@@ -29,14 +29,17 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional, AsyncGenerator, List
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+import secrets
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from database import get_connection, init_db
 from haversine import rank_resources, nearest_agency
-from agents import run_crew_and_dispatch, simulate_vip_bribe, start_reaper, compute_allocation_plan
+from agents import (run_crew_and_dispatch, simulate_vip_bribe, start_reaper,
+                    compute_allocation_plan, recover_inflight_incidents)
 from priority_engine import engine as priority_engine
 import env_alerts
 
@@ -48,6 +51,18 @@ CORS_ORIGINS = [
         "CORS_ORIGINS", "http://localhost:5173,http://localhost:3000"
     ).split(",") if o.strip()
 ]
+# Admin API key. When set, PII-bearing reads and action endpoints require the
+# X-Admin-Key header. When UNSET the gate is open (local demo mode) and a
+# startup warning is printed — set ADMIN_API_KEY for any shared deployment.
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+
+
+def require_admin(x_admin_key: str = Header(default="")):
+    """Dependency guarding admin surfaces. No-op until ADMIN_API_KEY is set."""
+    if not ADMIN_API_KEY:
+        return  # demo mode — unauthenticated (warned at startup)
+    if not secrets.compare_digest(x_admin_key, ADMIN_API_KEY):
+        raise HTTPException(status_code=401, detail="Valid X-Admin-Key header required")
 
 
 # ── App Setup ─────────────────────────────────────────────────────────────────
@@ -55,6 +70,11 @@ CORS_ORIGINS = [
 async def lifespan(app: FastAPI):
     init_db()
     start_reaper()  # recover units stranded by any crashed mission thread
+    # Crash recovery: re-queue / re-admit incidents orphaned by a restart
+    # (their lifecycle timers were daemon threads in the previous process).
+    recover_inflight_incidents()
+    if not ADMIN_API_KEY:
+        print("[API] WARNING: ADMIN_API_KEY not set - admin endpoints are UNAUTHENTICATED (demo mode).")
     print(f"[API] Sentinel-AI v2.0 started. Admission delay: {ADMISSION_DELAY_SECONDS}s")
     yield
 
@@ -362,7 +382,7 @@ def get_agencies(category: Optional[str] = None):
     return _rows_to_list(rows)
 
 
-@app.get("/api/incidents")
+@app.get("/api/incidents", dependencies=[Depends(require_admin)])
 def get_incidents(status: Optional[str] = None, priority: Optional[str] = None):
     conn = get_connection()
     if status and priority:
@@ -391,10 +411,12 @@ def get_incidents(status: Optional[str] = None, priority: Optional[str] = None):
         inc["env_hazard"] = env["hazard"]
         inc["env_alert"] = env
         inc["alert_level"] = priority_engine.alert_for_incident(inc)
+        # PII: raw Aadhaar never leaves the process.
+        inc["aadhar_id"] = _mask_aadhaar(inc.get("aadhar_id"))
     return incidents
 
 
-@app.get("/api/audit")
+@app.get("/api/audit", dependencies=[Depends(require_admin)])
 def get_audit(incident_id: Optional[int] = None):
     conn = get_connection()
     if incident_id:
@@ -406,7 +428,10 @@ def get_audit(incident_id: Optional[int] = None):
             "SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 100"
         ).fetchall()
     conn.close()
-    return _rows_to_list(rows)
+    logs = _rows_to_list(rows)
+    for log in logs:  # PII: raw Aadhaar never leaves the process.
+        log["aadhar_id"] = _mask_aadhaar(log.get("aadhar_id"))
+    return logs
 
 
 @app.get("/api/allocations")
@@ -445,7 +470,7 @@ def get_rescue_units(unit_type: Optional[str] = None, status: Optional[str] = No
     return _rows_to_list(rows)
 
 
-@app.get("/api/victims")
+@app.get("/api/victims", dependencies=[Depends(require_admin)])
 def get_victims(incident_id: Optional[int] = None, status: Optional[str] = None):
     """Individual victim tracking with placement info."""
     conn = get_connection()
@@ -468,11 +493,13 @@ def get_victims(incident_id: Optional[int] = None, status: Optional[str] = None)
     base += " ORDER BY v.incident_id DESC, v.id"
     rows = conn.execute(base, params).fetchall()
     conn.close()
-    # Mask Aadhaar for privacy
+    # Mask Aadhaar SERVER-SIDE: the raw 12-digit number never leaves the process.
+    # (Previously aadhar_id_masked was added but the raw field shipped alongside.)
     result = []
     for row in rows:
         d = dict(row)
         d["aadhar_id_masked"] = _mask_aadhaar(d.get("aadhar_id"))
+        d["aadhar_id"] = d["aadhar_id_masked"]
         result.append(d)
     return result
 
@@ -826,7 +853,7 @@ def create_chatbot_sos(data: ChatbotSOSIn, background_tasks: BackgroundTasks):
     }
 
 
-@app.post("/api/vip-bribe")
+@app.post("/api/vip-bribe", dependencies=[Depends(require_admin)])
 def vip_bribe(data: VipBribeIn):
     result = simulate_vip_bribe(data.incident_id, data.vip_name)
     return result

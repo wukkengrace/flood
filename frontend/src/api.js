@@ -5,11 +5,19 @@
 
 export const API = "http://localhost:8000/api";
 
+// Admin key for protected endpoints (set VITE_ADMIN_KEY to match the backend's
+// ADMIN_API_KEY). When neither is set the backend runs in open demo mode.
+const ADMIN_KEY = import.meta.env.VITE_ADMIN_KEY || "";
+
 export async function apiFetch(path, opts = {}) {
   try {
     const r = await fetch(API + path, {
       ...opts,
-      headers: { "Content-Type": "application/json", ...opts.headers },
+      headers: {
+        "Content-Type": "application/json",
+        ...(ADMIN_KEY ? { "X-Admin-Key": ADMIN_KEY } : {}),
+        ...opts.headers,
+      },
     });
     if (!r.ok) {
       let err;

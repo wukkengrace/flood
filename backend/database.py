@@ -68,17 +68,21 @@ def claim_beds(resource_id: int, n: int) -> int:
         if cur.rowcount == 1:
             claimed = n
         else:
-            # Capacity short — claim whatever remains, never going negative.
-            row = conn.execute(
-                "SELECT cap_avail FROM resources WHERE id = ?", (resource_id,)
-            ).fetchone()
-            avail = int(row["cap_avail"]) if row else 0
-            claimed = max(0, avail)
-            if claimed:
-                conn.execute(
-                    "UPDATE resources SET cap_avail = cap_avail - ? WHERE id = ?",
-                    (claimed, resource_id),
-                )
+            # Shortfall path: claim the remainder one GUARDED decrement at a
+            # time. Each UPDATE re-checks cap_avail >= 1 atomically, so two
+            # concurrent shortfall claimers can never drive capacity negative
+            # (fixes the read-then-write TOCTOU of the old SELECT + blind
+            # decrement, where both could read avail=1 and both subtract it).
+            claimed = 0
+            for _ in range(n):
+                got = conn.execute(
+                    "UPDATE resources SET cap_avail = cap_avail - 1 "
+                    "WHERE id = ? AND cap_avail >= 1",
+                    (resource_id,),
+                ).rowcount
+                if got != 1:
+                    break
+                claimed += 1
         # Mark Full when exhausted.
         conn.execute(
             "UPDATE resources SET status='Full' WHERE id = ? AND cap_avail <= 0",

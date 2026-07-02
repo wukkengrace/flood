@@ -195,7 +195,9 @@ def _get_deployed_unit(unit_type: str, incident_lat: float, incident_lon: float)
     conn = get_connection()
     rows = conn.execute("""
         SELECT ru.*, i.id as inc_id, i.severity, i.emergency_type, i.flood_level,
-               i.medical_cnt, i.is_disability, i.is_lgbtq
+               i.medical_cnt, i.is_disability, i.is_lgbtq,
+               i.total_victims, i.priority, i.child_cnt,
+               i.lat as inc_lat, i.lon as inc_lon
         FROM rescue_units ru
         JOIN incidents i ON ru.current_incident_id = i.id
         WHERE ru.unit_type=? AND ru.status='Deployed'
@@ -208,7 +210,11 @@ def _get_deployed_unit(unit_type: str, incident_lat: float, incident_lon: float)
 
     candidates = []
     for u in units:
-        # Score the incident this unit is serving
+        # Score the incident this unit is serving from the FULL row. Omitting
+        # total_victims/priority made the engine reconstruct ~1 victim, so a
+        # 30-victim active mission looked preemptible by any 2-victim call —
+        # and this picker disagreed with _get_active_mission_contexts (which
+        # scores full rows) about the very same missions.
         inc_dict = {
             "severity": u.get("severity", "Low"),
             "emergency_type": u.get("emergency_type", "Other"),
@@ -216,6 +222,10 @@ def _get_deployed_unit(unit_type: str, incident_lat: float, incident_lon: float)
             "medical_cnt": u.get("medical_cnt", 0),
             "is_disability": u.get("is_disability", 0),
             "is_lgbtq": u.get("is_lgbtq", 0),
+            "total_victims": u.get("total_victims", 0),
+            "priority": u.get("priority", "Standard"),
+            "child_cnt": u.get("child_cnt", 0),
+            "env_hazard": env_alerts.env_hazard_for(u.get("inc_lat"), u.get("inc_lon")),
         }
         score, raw_score = _pe.score_incident(inc_dict)
 
@@ -367,10 +377,23 @@ def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse
         return _haversine_km(inc["lat"], inc["lon"], r["lat"], r["lon"])
 
     primary = by_id.get(primary_resource_id)
-    others = sorted((r for r in resources
-                     if r["id"] != primary_resource_id and r.get("cap_avail", 0) > 0),
-                    key=_dist)
-    candidates = ([primary] if primary else []) + others
+    # Cascade is TYPE-AWARE: overflow prefers resources of the same type as the
+    # primary (Hospital overflow -> another Hospital), nearest first. Cross-type
+    # placement (e.g. a medical victim into a Shelter) is a logged last resort,
+    # never a silent default.
+    primary_type = (primary or {}).get("type")
+    same_type = sorted((r for r in resources
+                        if r["id"] != primary_resource_id
+                        and r.get("cap_avail", 0) > 0
+                        and r.get("type") == primary_type),
+                       key=_dist)
+    cross_type = sorted((r for r in resources
+                         if r["id"] != primary_resource_id
+                         and r.get("cap_avail", 0) > 0
+                         and r.get("type") != primary_type),
+                        key=_dist)
+    candidates = ([primary] if primary else []) + same_type + cross_type
+    cross_type_ids = {r["id"] for r in cross_type}
 
     idx = placed = 0
     for res in candidates:
@@ -395,10 +418,13 @@ def _place_victims_priority(incident_id: int, primary_resource_id: int, push_sse
                 % ",".join("?" * len(shl)), (res["id"], res["name"], *shl))
         conn.commit(); conn.close()
         if res["id"] != primary_resource_id:
+            cross = res["id"] in cross_type_ids
             push_sse(f"[Capacity] Re-routed {got} victim(s) from Incident #{incident_id} "
-                     f"to {res['name']} (nearer resource full).")
+                     f"to {res['name']}{' (CROSS-TYPE last resort)' if cross else ''} "
+                     f"(nearer resource full).")
             _log_dispatch_event(incident_id, "SHELTER_FALLBACK",
-                                f"Re-routed {got} victim(s) to {res['name']} — "
+                                f"Re-routed {got} victim(s) to {res['name']} "
+                                f"({'cross-type last resort' if cross else 'same type'}) — "
                                 f"resource #{primary_resource_id} full.")
         idx += got
         placed += got
@@ -818,6 +844,54 @@ def start_reaper():
 
     threading.Thread(target=_loop, daemon=True).start()
     print(f"[Reaper] started (every {REAPER_INTERVAL_SECONDS}s, deadline {REAPER_MAX_DEPLOY_SECONDS}s).")
+
+
+def recover_inflight_incidents():
+    """
+    Crash/restart recovery. All in-flight lifecycle state lives in daemon-thread
+    timers, so a process restart orphans any incident that was mid-flight:
+      - 'Dispatched'      -> its mission thread is gone; re-queue as 'Pending'
+                             (its unit is recovered separately by the reaper).
+      - 'Rescue_Complete' / 'PAUSED_BY_OVERRIDE'
+                          -> its admission timer is gone; restart admission via
+                             the existing override-resume machinery.
+    Finally kick one queue drain per fleet so re-queued incidents don't sit
+    waiting for the next unit-freed event. Returns (requeued, readmitted).
+    """
+    conn = get_connection()
+    redispatch = [dict(r)["id"] for r in conn.execute(
+        "SELECT id FROM incidents WHERE status='Dispatched'").fetchall()]
+    readmit = [dict(r)["id"] for r in conn.execute(
+        "SELECT id FROM incidents WHERE status IN ('Rescue_Complete','PAUSED_BY_OVERRIDE')"
+    ).fetchall()]
+    for iid in redispatch:
+        conn.execute("UPDATE incidents SET status='Pending' WHERE id=?", (iid,))
+    conn.commit()
+    conn.close()
+
+    for iid in redispatch:
+        _log_dispatch_event(iid, "TRIAGE_COMPLETE",
+                            "Recovered after restart: mission thread lost, re-queued for dispatch.")
+    for iid in readmit:
+        _restart_admission_for_paused(iid)  # reuses the resume machinery + full timer
+
+    if redispatch:
+        # Nothing else triggers a drain until a unit frees — kick one per fleet.
+        conn = get_connection()
+        unit_ids = [dict(r)["id"] for r in conn.execute(
+            "SELECT MIN(id) as id FROM rescue_units WHERE status='Available' GROUP BY unit_type"
+        ).fetchall()]
+        conn.close()
+        for uid in unit_ids:
+            try:
+                _dispatch_pending_by_priority(uid, lambda msg: None)
+            except Exception as e:
+                print(f"[Recovery] drain kick failed for unit {uid}: {e}")
+
+    if redispatch or readmit:
+        print(f"[Recovery] re-queued {len(redispatch)} dispatched, "
+              f"re-admitted {len(readmit)} in-admission incident(s) after restart.")
+    return (len(redispatch), len(readmit))
 
 
 def _pause_incident_by_override(paused_iid: int, new_iid: int, new_score: float, push_sse):
