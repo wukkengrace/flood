@@ -39,6 +39,73 @@ function ChatBubble({ from, children, animate }) {
   );
 }
 
+// ── Location picker: map with a draggable pin (replaces raw lat/lon UX) ──────
+// Uses the same CDN Leaflet + CARTO tiles as the admin dashboard. The pin is
+// draggable (and the map tappable) so a victim can CORRECT a bad GPS fix,
+// which a coordinate readout never allowed.
+function LocationPicker({ lat, lon, onChange }) {
+  const mapRef = useRef(null);
+  const mapInstance = useRef(null);
+  const markerRef = useRef(null);
+
+  useEffect(() => {
+    if (mapInstance.current || !mapRef.current) return;
+    let cancelled = false;
+    const tryInit = () => {
+      if (cancelled || mapInstance.current) return;
+      // Leaflet is injected async from a CDN — poll until it lands.
+      if (!window.L || !mapRef.current) { setTimeout(tryInit, 100); return; }
+      const L = window.L;
+      const la = parseFloat(lat) || 8.5150;
+      const lo = parseFloat(lon) || 76.9300;
+      const map = L.map(mapRef.current, { center: [la, lo], zoom: 16 });
+      L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+        attribution: "© OpenStreetMap © CARTO", maxZoom: 19,
+      }).addTo(map);
+      const icon = L.divIcon({
+        className: "", iconSize: [22, 22], iconAnchor: [11, 11],
+        html: '<div style="width:18px;height:18px;border-radius:50%;background:#c1121f;border:3px solid #fff;box-shadow:0 0 0 2px #c1121f;"></div>',
+      });
+      const marker = L.marker([la, lo], { icon, draggable: true }).addTo(map);
+      marker.on("dragend", () => {
+        const p = marker.getLatLng();
+        onChange(p.lat.toFixed(6), p.lng.toFixed(6));
+      });
+      map.on("click", (e) => {
+        marker.setLatLng(e.latlng);
+        onChange(e.latlng.lat.toFixed(6), e.latlng.lng.toFixed(6));
+      });
+      mapInstance.current = map;
+      markerRef.current = marker;
+    };
+    tryInit();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Follow external coordinate changes (late GPS fix, manual field edits).
+  useEffect(() => {
+    const map = mapInstance.current;
+    const marker = markerRef.current;
+    const la = parseFloat(lat);
+    const lo = parseFloat(lon);
+    if (!map || !marker || Number.isNaN(la) || Number.isNaN(lo)) return;
+    const cur = marker.getLatLng();
+    if (Math.abs(cur.lat - la) > 1e-6 || Math.abs(cur.lng - lo) > 1e-6) {
+      marker.setLatLng([la, lo]);
+      map.setView([la, lo], map.getZoom());
+    }
+  }, [lat, lon]);
+
+  return (
+    <div className="relative z-0">
+      <div ref={mapRef} className="h-[240px] w-full border border-[#c8d2de] rounded-none" />
+      <div className="text-[10px] text-[#54606e] mt-1.5">
+        Drag the red pin (or tap the map) if the marked point is not your exact location.
+      </div>
+    </div>
+  );
+}
+
 function TypingIndicator() {
   return (
     <div className="flex justify-start mb-4">
@@ -144,6 +211,21 @@ export default function SosPage() {
     return () => clearInterval(iv);
   }, []);
 
+  // ── Leaflet (CDN) for the location-picker map — same source as /admin ──
+  useEffect(() => {
+    if (!document.getElementById("leaflet-css")) {
+      const link = document.createElement("link");
+      link.id = "leaflet-css"; link.rel = "stylesheet";
+      link.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
+      document.head.appendChild(link);
+    }
+    if (!window.L) {
+      const s = document.createElement("script");
+      s.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+      document.head.appendChild(s);
+    }
+  }, []);
+
   // ── Auto-scroll chat ─────────────────────────────────────────────────────
   useEffect(() => {
     if (chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight;
@@ -200,9 +282,9 @@ export default function SosPage() {
     setPhase(PHASE.LOCATION);
     setTimeout(() => {
       if (locationReady) {
-        addBot(`📍 Location auto-detected!\nLatitude: ${lat}\nLongitude: ${lon}\n\nPlease verify these coordinates are correct, then click "Confirm Location".\n\n⚠️ In poor connectivity, read these numbers over phone/radio to a dispatcher.`);
+        addBot(`Location auto-detected. Check the RED PIN on the map below - is that where you are?\n\nIf it is off, drag the pin (or tap the map) to your exact spot, then press "Confirm Location".\n\nIn poor connectivity, read the coordinate numbers under the map over phone/radio to a dispatcher.`);
       } else {
-        addBot("📍 Detecting your location... Please wait or enter coordinates manually.");
+        addBot("Detecting your location... Please wait, or place the pin on the map manually.");
       }
     }, 700);
   };
@@ -430,16 +512,23 @@ export default function SosPage() {
         {/* ── Phase 1: Location ──────────────────────────────────────────── */}
         {phase === PHASE.LOCATION && (
           <div className="sos-input-area flex-col gap-3">
+            <LocationPicker
+              lat={lat}
+              lon={lon}
+              onChange={(la, lo) => { setLat(la); setLon(lo); }}
+            />
             <div className="coord-display">
-              <div className="text-[10px] text-[#54606e] uppercase tracking-widest mb-2">GPS Coordinates (for manual verification)</div>
+              <div className="text-[10px] text-[#54606e] uppercase tracking-widest mb-2">
+                GPS Coordinates (auto-filled from the pin; for radio readout)
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <label className="space-y-1">
                   <span className="text-[10px] text-[#7a8694]">Latitude</span>
-                  <input value={lat} onChange={(e) => setLat(e.target.value)} className="sos-input text-center font-mono text-lg" />
+                  <input value={lat} onChange={(e) => setLat(e.target.value)} className="sos-input text-center font-mono text-sm" />
                 </label>
                 <label className="space-y-1">
                   <span className="text-[10px] text-[#7a8694]">Longitude</span>
-                  <input value={lon} onChange={(e) => setLon(e.target.value)} className="sos-input text-center font-mono text-lg" />
+                  <input value={lon} onChange={(e) => setLon(e.target.value)} className="sos-input text-center font-mono text-sm" />
                 </label>
               </div>
             </div>
